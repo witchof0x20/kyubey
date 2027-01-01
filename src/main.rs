@@ -14,7 +14,7 @@ use kyubey::{
     run::{self, Delivery, Mode},
     state::{self, Network, Store},
     topology::{self, Link, Scan},
-    trust::{TrustDb, parse_selection},
+    trust::{Trust, TrustDb, parse_own, parse_selection},
     types::{CacheUrl, HostName},
 };
 use std::{
@@ -63,6 +63,10 @@ enum Cmd {
         /// Comma-separated hosts, or "none". Asks if omitted.
         #[arg(long)]
         set: Option<String>,
+        /// Comma-separated hosts that may build only their own system when it
+        /// is switched. Without --set, leaves all other hosts as they are.
+        #[arg(long = "self", value_name = "HOSTS")]
+        own: Option<String>,
     },
     /// Show the options for a build. Builds and copies nothing.
     Plan {
@@ -148,12 +152,12 @@ fn main() -> Result<()> {
         Cmd::Init { dir } => init(&dir, &store),
         Cmd::Hosts => show_hosts(&load_hosts()?, &store),
         Cmd::Scan { no_speed, cached } => scan(&load_hosts()?, &store, !no_speed, cached),
-        Cmd::Trust { flake, set } => {
+        Cmd::Trust { flake, set, own } => {
             let hosts = load_hosts()?;
             let url = nix::flake(&flake)?.url;
             let mut db = store.trust()?;
-            match set.as_deref() {
-                None => {
+            match (set.as_deref(), own.as_deref()) {
+                (None, None) => {
                     let session = Session::new()?;
                     let known = Builders::find(&hosts, &probe_all(&session, &hosts));
                     let mut offer: BTreeMap<_, _> = known
@@ -161,7 +165,7 @@ fn main() -> Result<()> {
                         .iter()
                         .map(|(h, c)| (h.clone(), Builders::describe(c)))
                         .collect();
-                    for h in db.trusted(&url) {
+                    for h in db.with(&url, Trust::Any) {
                         offer.entry(h.clone()).or_insert("trusted earlier".into());
                     }
                     offer.remove(session.local_name());
@@ -173,16 +177,31 @@ fn main() -> Result<()> {
                         ask_trust(&url, &offer, &mut db)?;
                     }
                 }
-                Some(s) => {
-                    let mut answers: BTreeMap<_, _> =
-                        hosts.hosts.keys().map(|h| (h.clone(), false)).collect();
-                    for w in s.split(',').filter(|_| s != "none") {
-                        let n = HostName::try_from(w.trim().to_string())?;
-                        *answers
-                            .get_mut(&n)
-                            .with_context(|| format!("{n} is not in the hosts file"))? = true;
+                (set, own) => {
+                    let list = |s: Option<&str>| -> Result<BTreeSet<HostName>> {
+                        let words = s
+                            .into_iter()
+                            .filter(|s| *s != "none")
+                            .flat_map(|s| s.split(','));
+                        words
+                            .map(|w| {
+                                let n = HostName::try_from(w.trim().to_string())?;
+                                if !hosts.hosts.contains_key(&n) {
+                                    bail!("{n} is not in the hosts file");
+                                }
+                                Ok(n)
+                            })
+                            .collect()
+                    };
+                    let (any, own) = (list(set)?, list(own)?);
+                    if let Some(h) = any.intersection(&own).next() {
+                        bail!("{h} is in both --set and --self");
                     }
-                    db.decide(&url, answers);
+                    if set.is_some() {
+                        db.decide(&url, hosts.hosts.keys().map(|h| (h.clone(), Trust::No)));
+                    }
+                    db.decide(&url, any.into_iter().map(|h| (h, Trust::Any)));
+                    db.decide(&url, own.into_iter().map(|h| (h, Trust::Own)));
                 }
             }
             store.save_trust(&db)?;
@@ -493,11 +512,30 @@ fn ask_trust(url: &str, offer: &BTreeMap<HostName, String>, db: &mut TrustDb) ->
         let line = ask("Numbers separated by commas, \"all\" or \"none\": ")?;
         match parse_selection(&line, offer.len()) {
             Ok(v) => {
-                let answers = offer
-                    .keys()
-                    .enumerate()
-                    .map(|(i, n)| (n.clone(), v.contains(&i)));
-                db.decide(url, answers);
+                let chosen = offer.keys().enumerate();
+                db.choose(url, chosen.map(|(i, n)| (n.clone(), v.contains(&i))));
+                return Ok(());
+            }
+            Err(e) => println!("{e}"),
+        }
+    }
+}
+
+/// Ask about the machine being switched, which need not be a builder at all.
+fn ask_own(url: &str, host: &HostName, db: &mut TrustDb) -> Result<()> {
+    if !std::io::stdin().is_terminal() {
+        bail!(
+            "not decided whether {host} may build its own system from {url}; run `kyubey trust --self {host}`, or `kyubey trust --set HOST,...`"
+        );
+    }
+    println!("May {host}, the machine being switched, build for {url}?");
+    println!("  self  only its own system (default)");
+    println!("  any   anything in this project");
+    println!("  no    nothing; only send it finished systems");
+    loop {
+        match parse_own(&ask("[self/any/no]: ")?) {
+            Ok(t) => {
+                db.decide(url, [(host.clone(), t)]);
                 return Ok(());
             }
             Err(e) => println!("{e}"),
@@ -506,13 +544,22 @@ fn ask_trust(url: &str, offer: &BTreeMap<HostName, String>, db: &mut TrustDb) ->
 }
 
 fn print_trust(url: &str, db: &TrustDb) {
-    let names: Vec<_> = db.trusted(url).into_iter().map(HostName::as_str).collect();
-    let list = if names.is_empty() {
-        "this machine only".into()
-    } else {
-        names.join(", ")
+    let names = |t| {
+        let v: Vec<_> = db.with(url, t).into_iter().map(HostName::as_str).collect();
+        v.join(", ")
     };
-    println!("{url}: {list}");
+    let (any, own) = (names(Trust::Any), names(Trust::Own));
+    println!(
+        "{url}: {}",
+        if any.is_empty() {
+            "this machine only"
+        } else {
+            &any
+        }
+    );
+    if !own.is_empty() {
+        println!("  only their own system: {own}");
+    }
 }
 
 struct Detail {
@@ -593,7 +640,9 @@ fn prepare(
         offer.insert(h.clone(), Builders::describe(c));
     }
     if hosts.hosts.contains_key(&destination) {
-        offer.insert(destination.clone(), "the machine being switched".into());
+        offer
+            .entry(destination.clone())
+            .or_insert("the machine being switched".into());
     }
     offer.remove(&local);
     if let Some(h) = &on
@@ -614,21 +663,32 @@ fn prepare(
             }
     });
     let mut db = store.trust()?;
-    let undecided: BTreeMap<_, _> = offer
+    let switching = matches!(what, What::Switch { .. }).then_some(&destination);
+    let mut undecided: BTreeMap<_, _> = offer
         .iter()
         .filter(|(h, _)| !db.decided(&flake.url, h))
         .map(|(h, w)| (h.clone(), w.clone()))
         .collect();
+    let ask_destination = undecided.contains_key(&destination);
+    // The general question is only about what Nix uses as a builder.
+    undecided.retain(|h, _| builders.configured.contains_key(h));
     if !undecided.is_empty() {
         ask_trust(&flake.url, &undecided, &mut db)?;
+    }
+    if ask_destination && !db.trusts(&flake.url, &destination) {
+        ask_own(&flake.url, &destination, &mut db)?;
+    }
+    if ask_destination || !undecided.is_empty() {
         store.save_trust(&db)?;
     }
-    let trusts = |h: &HostName| *h == local || db.trusts(&flake.url, h);
+    // Helping another builder takes general trust; doing this build may not.
+    let helps = |h: &HostName| *h == local || db.trusts(&flake.url, h);
+    let trusts = |h: &HostName| *h == local || db.may_build(&flake.url, h, switching);
     if let Some(h) = &on
         && !trusts(h)
     {
         bail!(
-            "{h} is not trusted to build {}; see `kyubey trust`",
+            "{h} is not trusted to build this for {}; see `kyubey trust`",
             flake.url
         );
     }
@@ -677,7 +737,7 @@ fn prepare(
         .into_iter()
         .map(|v| {
             v.into_iter()
-                .partition(|(h, _): &(HostName, Machine)| trusts(h))
+                .partition(|(h, _): &(HostName, Machine)| helps(h))
         })
         .unzip();
     let could_help = Mutex::new(BTreeSet::new());

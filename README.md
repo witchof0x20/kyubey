@@ -50,6 +50,10 @@ kyubey does not define builders, it only picks from what Nix already has:
 Being in the hosts file is not enough. Of these, only hosts matching the build's
 system are offered, and only those you trust for the project are used.
 
+A machine you only deploy to can be trusted with just its own system (`self` when
+asked, or `kyubey trust --self HOST`). It then never builds anything else, even if
+it is later added to a `nix.buildMachines`.
+
 For the builds it runs, kyubey overrides `nix.buildMachines` so nothing else gets
 work. If the chosen host cannot build some part itself (another architecture,
 say), it passes Nix just the entries of that host's `nix.buildMachines` that can.

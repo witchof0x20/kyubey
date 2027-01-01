@@ -6,7 +6,7 @@ use kyubey::{
     probe::Probe,
     state::{Network, iwd_wifi},
     topology::{Scan, Topology, parse_peers},
-    trust::{TrustDb, parse_selection},
+    trust::{Trust, TrustDb, parse_own, parse_selection},
     types::{HostName, SshDest, StorePath},
 };
 
@@ -172,7 +172,7 @@ fn trust_is_per_project() {
     let host = |n: &str| HostName::try_from(n.to_string()).unwrap();
     db.decide(
         "git+file:///a",
-        [(host("birch"), true), (host("aspen"), false)],
+        [(host("birch"), Trust::Any), (host("aspen"), Trust::No)],
     );
     assert!(db.trusts("git+file:///a", &host("birch")));
     assert!(!db.trusts("git+file:///a", &host("aspen")));
@@ -276,4 +276,53 @@ fn older_scans_still_count_for_their_network() {
     let mut t = Topology::default();
     t.save(&wired, scan(&wired, 1, None));
     assert!(t.find(&wired).unwrap().exact);
+}
+
+#[test]
+fn trusted_only_with_its_own_system() {
+    let host = |n: &str| HostName::try_from(n.to_string()).unwrap();
+    let (p, maple, birch) = ("git+file:///a", host("maple"), host("birch"));
+    let text = "[projects.\"git+file:///a\"]\nbirch = true\nmaple = \"self\"\noak = false\n";
+    let mut db = TrustDb::parse(text).unwrap();
+    assert!(db.may_build(p, &maple, Some(&maple)));
+    assert!(
+        !db.may_build(p, &maple, Some(&birch)),
+        "another host's system"
+    );
+    assert!(!db.may_build(p, &maple, None), "not a system at all");
+    assert!(
+        !db.trusts(p, &maple),
+        "not a general builder, so never a helper"
+    );
+    assert!(db.decided(p, &maple));
+    assert!(db.may_build(p, &birch, Some(&maple)) && db.may_build(p, &birch, None));
+    assert!(!db.may_build(p, &host("oak"), Some(&host("oak"))));
+    assert_eq!(TrustDb::parse(&db.to_toml().unwrap()).unwrap(), db);
+
+    // Leaving it out of a list of general builders does not take it away.
+    db.choose(p, [(maple.clone(), false), (birch.clone(), false)]);
+    assert!(db.may_build(p, &maple, Some(&maple)));
+    assert!(!db.may_build(p, &birch, Some(&birch)));
+    db.choose(p, [(maple.clone(), true)]);
+    assert!(db.trusts(p, &maple));
+
+    for bad in ["\"Self\"", "\"yes\"", "1"] {
+        assert!(
+            TrustDb::parse(&format!("[projects.a]\nx = {bad}\n")).is_err(),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn own_system_answers() {
+    for (text, want) in [
+        ("", Trust::Own),
+        ("self\n", Trust::Own),
+        ("any", Trust::Any),
+        ("no", Trust::No),
+    ] {
+        assert_eq!(parse_own(text).unwrap(), want, "{text:?}");
+    }
+    assert!(parse_own("y").is_err());
 }
