@@ -29,12 +29,14 @@ fn direct_copy() {
     );
     let (f, t) = (var("KYUBEY_FROM"), var("KYUBEY_TO"));
     // Not through `deliver`, which would hide a failure by relaying.
-    kyubey::direct::copy(s.dir(), &f, &t, &[&path]).unwrap();
+    kyubey::direct::copy(s.dir(), &f, &t, &[&path], kyubey::transfer::IMPORT).unwrap();
     assert!(nix::missing(&to, [&path]).unwrap().is_empty());
     let how = Options {
         compress: false,
         caches: None,
         direct: None,
+        link_bps: None,
+        unpack_bps: None,
     };
     deliver(&from, &to, &[&path], &how).unwrap();
 }
@@ -103,6 +105,8 @@ fn stream_from_here() {
         compress: true,
         caches: None,
         direct: None,
+        link_bps: None,
+        unpack_bps: None,
     };
     kyubey::transfer::copy(&Remote::Local, &to, &[&path], &how).unwrap();
     let took = start.elapsed().as_secs_f64();
@@ -116,4 +120,27 @@ fn stream_from_here() {
         "took {took:.0} s, model says {:.0} s",
         link.stream_secs(missing.len(), bytes)
     );
+}
+
+/// Forces an overlapping delivery of KYUBEY_PATH, which must need something
+/// that KYUBEY_TO lacks and the public cache has.
+#[test]
+#[ignore]
+fn overlap_from_here() {
+    let s = Session::new().unwrap();
+    let to = connect(&s, "KYUBEY_TO");
+    let path: StorePath = var("KYUBEY_PATH");
+    let caches = [kyubey::gather::PUBLIC_CACHE.to_string().try_into().unwrap()];
+    let how = Options {
+        compress: true,
+        caches: Some(&caches),
+        direct: None,
+        // Pretend everything is slow, so that overlapping looks worthwhile.
+        link_bps: Some(1.0),
+        unpack_bps: Some(1.0),
+    };
+    let done = kyubey::transfer::copy(&Remote::Local, &to, &[&path], &how).unwrap();
+    println!("{done:?}");
+    assert!(done.overlapped && done.cached_paths > 0 && done.sent_paths > 0);
+    assert!(nix::missing(&to, [&path]).unwrap().is_empty());
 }

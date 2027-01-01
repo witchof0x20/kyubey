@@ -488,3 +488,60 @@ fn transfers_are_modelled_by_protocol() {
     assert!(near.stepwise_secs(150, 750e3) < 1.0);
     assert_eq!(far.stream_secs(0, 0), 0.0);
 }
+
+#[test]
+fn receiving_speed_from_store_records() {
+    use kyubey::receive::{SCRIPT, expect, guess, learn, secs, speed};
+    // Two stretches, 1 GB in 50 s each, with a long wait between them, then
+    // an unrelated trickle.
+    let records = [
+        "1000 400000000 10",
+        "1025 300000000 5",
+        "1050 300000000 9",
+        "2000 500000000 2",
+        "2025 400000000 2",
+        "2050 100000000 2",
+        "90000 5000 1",
+    ];
+    assert_eq!(speed(&records.join("\n")), Some(20e6));
+    assert_eq!(
+        speed("1000 400000000 10\n"),
+        None,
+        "one moment is not a speed"
+    );
+    assert_eq!(speed("1 5 1\n20 5 1\nnonsense\n"), None);
+    // 20 MB/s unpacked is all a 6 MB/s link can bring in.
+    assert_eq!(expect(Some(20e6), Some(6e6), 16), guess(16));
+    assert_eq!(expect(Some(20e6), Some(100e6), 2), 20e6);
+    assert_eq!(expect(None, Some(100e6), 2), guess(2));
+    // A fast link does not help a machine that unpacks slowly.
+    assert_eq!(secs(600_000_000, 2_400_000_000, 120e6, 10e6), 240.0);
+    assert_eq!(secs(600_000_000, 2_400_000_000, 6e6, 100e6), 100.0);
+    assert!(guess(2) < guess(16) && guess(1000) <= 200e6);
+    assert_eq!(learn(Some(10e6), 400_000_000, 20.0), Some(15e6));
+    assert_eq!(learn(Some(10e6), 1000, 20.0), Some(10e6));
+    // The pipeline that produces the records, on a small sample.
+    let json = r#"[{"ca":null,"narHash":"sha256-1","narSize":100,"path":"/nix/store/a","references":["/nix/store/x","/nix/store/y"],"registrationTime":7,"signatures":["cache.nixos.org-1:aa,bb"],"valid":true},{"narSize":50,"path":"/nix/store/b","references":[],"registrationTime":7,"signatures":[],"valid":true},{"narSize":30,"path":"/nix/store/c","references":[],"registrationTime":7,"ultimate":false,"signatures":["cache.nixos.org-1:cc"]}]"#;
+    let script = SCRIPT.split_once("2>/dev/null |").unwrap().1;
+    let out = std::process::Command::new("sh")
+        .args(["-c", &format!("printf %s \"$0\" | {script}"), json])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "7 130 2\n");
+}
+
+#[test]
+fn overlapping_deliveries() {
+    use kyubey::transfer::{Parts, delivery_secs, worth_overlapping};
+    let parts = |cached, sent, unpack| Parts {
+        cached,
+        sent,
+        unpack,
+    };
+    assert!(worth_overlapping(&parts(260.0, 80.0, 5.0)));
+    assert!(
+        !worth_overlapping(&parts(260.0, 3.0, 0.1)) && !worth_overlapping(&parts(2.0, 80.0, 5.0))
+    );
+    assert_eq!(delivery_secs(&parts(260.0, 80.0, 5.0)), 265.0);
+    assert_eq!(delivery_secs(&parts(260.0, 3.0, 1.0)), 263.0);
+}

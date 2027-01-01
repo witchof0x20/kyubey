@@ -149,8 +149,15 @@ fn host_keys(dest: &SshDest, e: &Endpoint) -> Result<String> {
     Ok(out)
 }
 
-/// Stream exactly `paths` from one host straight to another.
-pub fn copy(dir: &Path, from: &SshDest, to: &SshDest, paths: &[&StorePath]) -> Result<()> {
+/// Stream exactly `paths` from one host straight to another, into the command
+/// `sink` there.
+pub fn copy(
+    dir: &Path,
+    from: &SshDest,
+    to: &SshDest,
+    paths: &[&StorePath],
+    sink: &str,
+) -> Result<()> {
     let hop = Hop {
         from: endpoint(from)?,
         to: endpoint(to)?,
@@ -193,7 +200,7 @@ ssh -n -F "$d/config" target true || exit 1
         known = shell_quote(&known),
         config = shell_quote(&config(&hop.to)),
         export = nix::export_command(paths),
-        import = shell_quote(&format!("{REMOTE_PATH}nix-store --import >/dev/null")),
+        import = shell_quote(&format!("{REMOTE_PATH}{sink}")),
     );
     // A connection of its own: the shared one has no agent forwarding.
     visible(

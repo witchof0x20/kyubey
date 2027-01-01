@@ -1,7 +1,13 @@
 //! Files kyubey writes, under the XDG data dir. Private to the user.
 use crate::{
-    history::History, hydra::Answers, inputs::Inputs, nix::Target, runlog::RunLog,
-    topology::Topology, trust::TrustDb, types::HostName,
+    history::History,
+    hydra::Answers,
+    inputs::Inputs,
+    nix::Target,
+    runlog::{Activation, RunLog},
+    topology::Topology,
+    trust::TrustDb,
+    types::HostName,
 };
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -149,14 +155,19 @@ impl Store {
     }
 
     pub fn log_run(&self, run: &RunLog) -> Result<()> {
+        self.append("runs.jsonl", &serde_json::to_string(run)?)
+    }
+    pub fn log_activation(&self, a: &Activation) -> Result<()> {
+        self.append("activations.jsonl", &serde_json::to_string(a)?)
+    }
+    fn append(&self, name: &str, line: &str) -> Result<()> {
         std::fs::create_dir_all(&self.dir)?;
-        let line = serde_json::to_string(run)? + "\n";
         std::fs::OpenOptions::new()
             .append(true)
             .create(true)
             .mode(0o600)
-            .open(self.dir.join("runs.jsonl"))?
-            .write_all(line.as_bytes())?;
+            .open(self.dir.join(name))?
+            .write_all(format!("{line}\n").as_bytes())?;
         Ok(())
     }
 

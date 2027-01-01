@@ -19,6 +19,7 @@ pub mod nix;
 pub mod plan;
 pub mod prefetch;
 pub mod probe;
+pub mod receive;
 pub mod reuse;
 pub mod run;
 pub mod runlog;

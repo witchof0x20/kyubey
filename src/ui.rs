@@ -22,6 +22,10 @@ pub enum Event {
     Cache {
         bps: f64,
     },
+    /// Found out how fast it unpacks downloads.
+    Unpack {
+        bps: f64,
+    },
     /// Part of a speed test.
     Transfer {
         up: bool,
@@ -87,6 +91,7 @@ struct Row {
     up: Option<f64>,
     down: Option<f64>,
     cache: Option<f64>,
+    unpack: Option<f64>,
     peers: Option<(usize, usize)>,
     /// What happens next, while it is not done.
     stage: &'static str,
@@ -99,6 +104,7 @@ impl Row {
             parts.extend(bps.map(|b| format!("{sign} {}", graded(b))));
         }
         parts.extend(self.cache.map(|b| format!("cache {}", graded(b))));
+        parts.extend(self.unpack.map(|b| format!("unpacks {}", graded(b))));
         parts.extend(self.peers.map(|(n, of)| format!("reaches {n}/{of}")));
         for text in [self.via.as_str(), self.stage] {
             if !text.is_empty() {
@@ -194,6 +200,7 @@ impl Watch for Fancy {
                 row.stage = "waiting for its turn ...";
             }
             Event::Cache { bps } => row.cache = Some(bps),
+            Event::Unpack { bps } => row.unpack = Some(bps),
             Event::Transfer { up, done, total } => {
                 if done == 0 {
                     bar.set_style(Self::moving(up));

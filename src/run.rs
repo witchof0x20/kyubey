@@ -4,7 +4,7 @@ use crate::{
     gather::Closure,
     hosts::Kind,
     nix::{self, Flake},
-    transfer::{self, Options},
+    transfer::{self, Delivered, Options},
     types::{SshDest, StorePath},
 };
 use anyhow::{Context, Result, bail};
@@ -206,7 +206,7 @@ pub fn send_derivation(
         });
     }
     eprintln!("sending derivations to {d} ...");
-    transfer::copy(&Remote::Local, to, &[drv], &plain(compress))
+    transfer::copy(&Remote::Local, to, &[drv], &plain(compress)).map(drop)
 }
 
 /// Send only the flake's source and evaluate there.
@@ -231,6 +231,8 @@ fn plain(compress: bool) -> Options<'static> {
         compress,
         caches: None,
         direct: None,
+        link_bps: None,
+        unpack_bps: None,
     }
 }
 
@@ -240,13 +242,18 @@ pub fn send_results(to: &Remote, paths: &[StorePath], how: &Options) -> Result<(
         return Ok(());
     };
     eprintln!("sending {} finished results to {d} ...", paths.len());
-    transfer::copy(&Remote::Local, to, &paths.iter().collect::<Vec<_>>(), how)
+    transfer::copy(&Remote::Local, to, &paths.iter().collect::<Vec<_>>(), how).map(drop)
 }
 
 /// Make `outputs` valid on `to`, which may be this machine.
-pub fn deliver(from: &Remote, to: &Remote, outputs: &[&StorePath], how: &Options) -> Result<()> {
+pub fn deliver(
+    from: &Remote,
+    to: &Remote,
+    outputs: &[&StorePath],
+    how: &Options,
+) -> Result<Delivered> {
     if nix::missing(to, outputs.iter().copied())?.is_empty() {
-        return Ok(());
+        return Ok(Delivered::default());
     }
     match (dest(from), dest(to)) {
         (None, None) => bail!("the build did not produce its outputs"),

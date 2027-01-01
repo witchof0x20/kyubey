@@ -26,6 +26,7 @@ fn cand(name: &str) -> Candidate {
         },
         fetch_secs: 0.0,
         delivery_secs: 0.0,
+        delivery_bytes: 0,
         offload: None,
     }
 }

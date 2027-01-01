@@ -51,7 +51,8 @@ others with `nixos-rebuild` on the host itself. Macs are activated the way
   system is running instead of activating again.
 
 Each run is logged to `~/.local/share/kyubey/runs.jsonl`, estimates next to what
-really happened, and improves later estimates. The log stays on this machine.
+really happened, and improves later estimates; `activations.jsonl` has how long
+activating took. The logs stay on this machine.
 
 ## What gets sent where
 
@@ -63,6 +64,10 @@ really happened, and improves later estimates. The log stays on this machine.
   each path, which for the thousands of files describing a system can take an hour
   on a slow link. Estimates use upload and download speed, round trip and the
   number of paths, according to how each transfer works.
+- While a host downloads from its caches, the rest is sent to it at the same time
+  and waits in a private temporary directory, which removes itself if we go away.
+  How fast a host unpacks is read from its own store records by `kyubey scan`, and
+  learned from every delivery; for small servers that is the real limit.
 - Results go straight from one host to another if the scan found a direct link,
   otherwise through this machine. For that the source host is lent the target's
   ssh key through a forwarded agent: the key itself stays here, and OpenSSH limits

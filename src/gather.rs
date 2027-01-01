@@ -10,6 +10,7 @@ use crate::{
     },
     prefetch::Memory,
     probe::Probe,
+    receive,
     reuse::{Node, cache_wins, pick},
     timings::{TYPICAL_WIDTH, Timings, package},
     transfer::Link,
@@ -35,6 +36,7 @@ impl Closure {
 
 struct Cached {
     download_size: u64,
+    unpacked: u64,
     references: Vec<StorePath>,
 }
 
@@ -257,19 +259,19 @@ impl Graph {
         }
     }
 
-    /// Bytes host `i` downloads to get `paths` and all they need.
-    fn download_bytes<'a>(
-        &'a self,
-        i: usize,
-        paths: impl IntoIterator<Item = &'a StorePath>,
-    ) -> u64 {
+    /// Bytes host `i` downloads to get `paths` and all they need, and their
+    /// size unpacked.
+    fn download_bytes(&self, i: usize, paths: &[&StorePath]) -> (u64, u64) {
         let Ok(missing) = &self.missing[i] else {
-            return 0;
+            return (0, 0);
         };
-        closure_bytes(paths, |p| {
-            let c = self.in_cache(i, p).filter(|_| missing.contains(p))?;
-            Some((c.download_size, c.references.as_slice()))
-        })
+        let total = |size: fn(&Cached) -> u64| {
+            closure_bytes(paths.iter().copied(), |p| {
+                let c = self.in_cache(i, p).filter(|_| missing.contains(p))?;
+                Some((size(c), c.references.as_slice()))
+            })
+        };
+        (total(|c| c.download_size), total(|c| c.unpacked))
     }
 
     /// Packages that would be compiled somewhere.
@@ -310,6 +312,7 @@ impl Graph {
                             p,
                             Cached {
                                 download_size: i.download_size,
+                                unpacked: i.nar_size,
                                 references: i.references,
                             },
                         )
@@ -378,6 +381,9 @@ pub fn read_drv(p: &StorePath) -> Result<Drv> {
     Drv::parse(&String::from_utf8_lossy(&bytes)).with_context(|| format!("parsing {p}"))
 }
 
+/// Assumed until a scan has measured it.
+const UNKNOWN_CACHE_BPS: f64 = 10e6;
+
 /// What is known about one host's speed.
 pub struct Speed {
     pub up_bps: Option<f64>,
@@ -385,6 +391,8 @@ pub struct Speed {
     pub down_bps: Option<f64>,
     pub rtt: Option<f64>,
     pub cache_bps: Option<f64>,
+    /// How fast it unpacks downloads.
+    pub unpack_bps: f64,
     pub cores: f64,
     /// How much longer one of its cores takes than one of ours.
     pub slowness: f64,
@@ -392,6 +400,11 @@ pub struct Speed {
 }
 
 impl Speed {
+    /// Getting what `need` takes from caches.
+    pub fn fetch_secs(&self, need: &Need) -> f64 {
+        let link = self.cache_bps.unwrap_or(UNKNOWN_CACHE_BPS);
+        receive::secs(need.fetch_bytes, need.fetch_unpacked, link, self.unpack_bps)
+    }
     pub fn up(&self) -> Link {
         Link {
             bps: self.up_bps,
@@ -584,6 +597,7 @@ pub struct Need {
     /// Names of derivations that compile something.
     pub heavy: Vec<String>,
     pub fetch_bytes: u64,
+    pub fetch_unpacked: u64,
     /// Derivations plus the sources it cannot fetch by itself.
     pub drv_upload: u64,
     /// Locked inputs it can download instead of receiving.
@@ -741,7 +755,7 @@ impl Need {
             self.add(&step, probe);
             self.steps.push(step);
         }
-        self.fetch_bytes = g.download_bytes(index, fetched);
+        (self.fetch_bytes, self.fetch_unpacked) = g.download_bytes(index, &fetched);
         self.work.chain_secs = chain_secs(&self.steps, |i| self.steps[i].secs(speed));
         self.reuse_paths = sent.len();
         self.reuse_bytes = sent.iter().map(|i| here.sizes[*i]).sum();
@@ -778,17 +792,15 @@ impl Need {
             .iter()
             .filter(|s| !stays(package_of(&s.drv)))
             .collect();
-        let heavy = back
-            .iter()
-            .filter(|s| s.heavy)
-            .map(|s| package_of(&s.drv).to_string());
-        let sizes = nix::earlier_sizes(&heavy.collect())?;
-        let size = |s: &&Step| match s.heavy {
-            true => sizes
-                .get(package_of(&s.drv))
-                .copied()
-                .unwrap_or(UNKNOWN_OUTPUT),
-            false => SMALL_OUTPUT,
+        let names = back.iter().map(|s| package_of(&s.drv).to_string());
+        let sizes = nix::earlier_sizes(&names.collect())?;
+        let size = |s: &&Step| {
+            let unknown = if s.heavy {
+                UNKNOWN_OUTPUT
+            } else {
+                SMALL_OUTPUT
+            };
+            sizes.get(package_of(&s.drv)).copied().unwrap_or(unknown)
         };
         Ok((back.len(), back.iter().map(size).sum()))
     }

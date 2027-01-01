@@ -9,6 +9,8 @@ pub const REPACKAGE_SECS: f64 = 10.0;
 pub const TRIVIAL_SECS: f64 = 0.5;
 /// A busy or slow machine still gets somewhere.
 pub const MIN_POWER: f64 = 0.2;
+/// Starting Nix and settling what to do, seen in every run.
+pub const START_SECS: f64 = 3.0;
 /// Plans this close, as a fraction, are equally good.
 const SAME: f64 = 0.05;
 /// Below this, answering a question takes longer than picking wrong.
@@ -59,6 +61,8 @@ pub struct Candidate {
     pub fetch_secs: f64,
     /// Getting the result from the builder to where it belongs.
     pub delivery_secs: f64,
+    /// What of that has to be uploaded from here.
+    pub delivery_bytes: u64,
     pub offload: Option<Offload>,
 }
 
@@ -93,7 +97,12 @@ pub struct Plan {
 impl Plan {
     pub fn secs(&self) -> f64 {
         let c = &self.candidate;
-        c.eval_secs + self.upload_secs + c.fetch_secs + self.build_secs + c.delivery_secs
+        c.eval_secs
+            + self.upload_secs
+            + c.fetch_secs
+            + self.build_secs
+            + c.delivery_secs
+            + START_SECS
     }
 }
 
@@ -169,10 +178,10 @@ pub fn decide(plans: &[Plan], cfg: &Config) -> Decision {
     if c.local && c.on_battery && c.work.heavy > c.offload.as_ref().map_or(0, |o| o.heavy) {
         why.push("it builds here on battery".into());
     }
-    if c.upload_bytes > cfg.ask_upload_mb.saturating_mul(1_000_000) {
+    if c.upload_bytes + c.delivery_bytes > cfg.ask_upload_mb.saturating_mul(1_000_000) {
         why.push(format!("it uploads more than {} MB", cfg.ask_upload_mb));
     }
-    if c.upload_bytes > 0 && c.upload_bps.is_none() {
+    if c.upload_bytes + c.delivery_bytes > 0 && c.upload_bps.is_none() {
         why.push("the link speed is unknown (run `kyubey scan`)".into());
     }
     if why.is_empty() {

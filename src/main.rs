@@ -13,13 +13,14 @@ use kyubey::{
     plan::{self, Candidate, Decision, Plan},
     prefetch::{self, Ahead, Memory},
     probe::{self, Probe},
+    receive,
     reuse::cache_wins,
     run::{self, Mode},
-    runlog::{self, Phases, RunLog},
+    runlog::{self, Activation, Phases, RunLog},
     state::{self, Network, Planned, Store},
     timings::{Timings, slowness},
     topology::{self, Link, Scan},
-    transfer::Options,
+    transfer::{self, Options, Parts},
     trust::{Trust, TrustDb, parse_own, parse_selection},
     types::{CacheUrl, HostName, StorePath},
     ui,
@@ -482,6 +483,9 @@ fn print_scan(s: &Scan) {
     }
     for (n, bps) in &s.cache_bps {
         println!("  {n:<18} {:>9}", speed(Some(*bps)));
+    }
+    for (n, bps) in &s.unpack_bps {
+        println!("  {n:<18} unpacks at {:>9}", speed(Some(*bps)));
     }
     println!("\nBetween hosts:");
     if std::io::stdout().is_terminal() {
@@ -1003,6 +1007,11 @@ fn prepare<'a>(
             down_bps: scan.as_ref().and_then(|s| s.reached.get(n)?.down_bps),
             rtt: *rtt,
             cache_bps: scan.as_ref().and_then(|s| s.cache_bps.get(n).copied()),
+            unpack_bps: receive::expect(
+                scan.as_ref().and_then(|s| s.unpack_bps.get(n).copied()),
+                scan.as_ref().and_then(|s| s.cache_bps.get(n).copied()),
+                p.cpus,
+            ),
             cores: cores::expected(cores::limit(hosts.hosts.get(n), p), p),
             correction: history.correction(n),
         })
@@ -1072,8 +1081,9 @@ fn prepare<'a>(
             cores: speed.power(),
             work: need.work.clone(),
             correction: speed.correction,
-            fetch_secs: need.fetch_bytes as f64 / speed.cache_bps.unwrap_or(UNKNOWN_CACHE_BPS),
+            fetch_secs: speed.fetch_secs(&need),
             delivery_secs: 0.0,
+            delivery_bytes: 0,
             offload: None,
         };
         if !is_local && !deployed {
@@ -1127,39 +1137,39 @@ fn prepare<'a>(
         );
     }
 
-    // Building here still means sending the result to the machine being
-    // switched. What it would take ready-made from us is a fair estimate.
-    if let Some(Detail { need, .. }) = details.get(&destination)
-        && destination != local
-    {
-        let to = ready.iter().zip(&speeds).find(|(r, _)| r.0 == destination);
-        for c in candidates.iter_mut().filter(|c| c.local) {
-            c.upload_bytes = need.reuse_bytes;
-            c.upload_paths = need.reuse_paths;
-            c.upload_bps = to.and_then(|(_, s)| s.up_bps);
-            c.rtt = to.and_then(|(_, s)| s.rtt);
-        }
-    }
-
     let running = (destination == local && matches!(what, What::Switch { .. }))
         .then(nix::running_packages)
         .transpose()?;
-    // A result built elsewhere still has to get there, and most of what the
-    // destination would download to build it, it also needs to run it.
-    let at = ready.iter().zip(&speeds).find(|(r, _)| r.0 == destination);
-    let cache = at
-        .and_then(|(_, s)| s.cache_bps)
-        .unwrap_or(UNKNOWN_CACHE_BPS);
-    let fetch = details.get(&destination).map_or(0, |d| d.need.fetch_bytes);
+    // A result built elsewhere still has to get there. What the destination
+    // would do to build it is the best guess at what that takes: download the
+    // same things, and be sent what it would have been sent or have built.
+    let speed_of = |h: &HostName| {
+        let all = ready.iter().zip(&speeds);
+        all.filter(|(r, _)| r.0 == *h).map(|(_, s)| s).next()
+    };
     for c in candidates.iter_mut().filter(|c| c.builder != destination) {
-        c.delivery_secs = fetch as f64 / cache;
-        // What was built has to come back, or go on, as well.
-        if !c.local
-            && let Some((_, speed)) = ready.iter().zip(&speeds).find(|(r, _)| r.0 == c.builder)
-        {
-            let (paths, size) = details[&c.builder].need.result_size(running.as_ref())?;
-            // Between two other hosts the speed is unknown; assume ours.
-            c.delivery_secs += speed.down().stream_secs(paths, size);
+        let there = details.get(&destination).map(|d| &d.need);
+        let need = there.unwrap_or(&details[&c.builder].need);
+        let (mut paths, mut bytes) = need.result_size(running.as_ref())?;
+        if destination != local && there.is_some() {
+            paths += need.reuse_paths;
+            bytes += need.reuse_bytes;
+        }
+        // Between two other hosts the speed is unknown; assume ours.
+        let link = match c.local {
+            true => speed_of(&destination).map(Speed::up),
+            false => speed_of(&c.builder).map(Speed::down),
+        };
+        let receiver = speed_of(&destination);
+        c.delivery_secs = transfer::delivery_secs(&Parts {
+            cached: receiver.zip(there).map_or(0.0, |(s, n)| s.fetch_secs(n)),
+            sent: link.unwrap_or_default().stream_secs(paths, bytes),
+            unpack: receiver.map_or(0.0, |s| bytes as f64 / s.unpack_bps),
+        });
+        if c.local {
+            c.delivery_bytes = bytes;
+            c.upload_bps = receiver.and_then(|s| s.up_bps);
+            c.rtt = receiver.and_then(|s| s.rtt);
         }
     }
 
@@ -1271,7 +1281,12 @@ fn cost_here(
         up_bps: None,
         down_bps: None,
         rtt: None,
-        cache_bps: scan.and_then(|s| s.cache_bps.get(local).copied()),
+        cache_bps: (scan.as_ref()).and_then(|s| s.cache_bps.get(local).copied()),
+        unpack_bps: receive::expect(
+            scan.as_ref().and_then(|s| s.unpack_bps.get(local).copied()),
+            scan.as_ref().and_then(|s| s.cache_bps.get(local).copied()),
+            probe.cpus,
+        ),
         cores: cores::expected(None, probe),
         slowness: 1.0,
         correction: 1.0,
@@ -1282,7 +1297,7 @@ fn cost_here(
     };
     let mut need = Need::default();
     need.add_builds(0, here, probe, &graph, &speed, &past)?;
-    let fetch = need.fetch_bytes as f64 / speed.cache_bps.unwrap_or(UNKNOWN_CACHE_BPS);
+    let fetch = speed.fetch_secs(&need);
     let build = need
         .work
         .chain_secs
@@ -1467,8 +1482,6 @@ fn ask_hydra(
 }
 
 const SHOWN: usize = 4;
-/// Assumed until a scan has measured it.
-const UNKNOWN_CACHE_BPS: f64 = 10e6;
 
 impl Prepared<'_> {
     fn show(&self) {
@@ -1555,8 +1568,12 @@ impl Prepared<'_> {
                 duration(c.fetch_secs)
             );
             if c.delivery_secs >= 1.0 {
+                let from_here = match c.delivery_bytes {
+                    0 => String::new(),
+                    n => format!(", {} of it from here", bytes(n)),
+                };
                 println!(
-                    "     return  {} to get the result there",
+                    "     return  {} to get the result there{from_here}",
                     duration(c.delivery_secs)
                 );
             }
@@ -1616,6 +1633,8 @@ impl Prepared<'_> {
             compress: slow(link),
             caches: cache_wins(link, cache).then(|| self.caches(&self.destination)),
             direct: self.direct(&c.builder).then(|| self.session.dir()),
+            link_bps: link,
+            unpack_bps: scan.and_then(|s| s.unpack_bps.get(&self.destination).copied()),
         }
     }
 
@@ -1728,6 +1747,8 @@ impl Prepared<'_> {
                 compress,
                 caches: detail.use_cache.then(|| self.caches(&c.builder)),
                 direct: None,
+                link_bps: c.upload_bps,
+                unpack_bps: None,
             };
             run::send_results(r, &detail.need.reuse, &how)
         })?;
@@ -1797,11 +1818,12 @@ impl Prepared<'_> {
         let outs: Vec<_> = target.outputs.values().collect();
         let (from, to) = (&plan.candidate.builder, &self.destination);
         if from != to {
-            self.on_host(to, 0, |to| {
+            let delivered = self.on_host(to, 0, |to| {
                 self.on_host(from, 1, |from| {
                     run::deliver(from, to, &outs, &self.delivery(plan))
                 })
             })?;
+            log.delivered = Some(delivered);
         }
         log.actual.deliver = clock.elapsed().as_secs_f64();
         Ok(target)
@@ -1828,6 +1850,7 @@ impl Prepared<'_> {
                 fetch_bytes: need.fetch_bytes,
                 estimated: runlog::estimate(plan),
                 actual: Phases::default(),
+                delivered: None,
                 outcome: "done".into(),
             };
             let result = self.attempt(plan, &mut log);
@@ -1893,6 +1916,17 @@ impl Prepared<'_> {
             let mut h = store.history()?;
             h.record(c.builder.clone(), c.guessed_build_secs(), secs, log.at);
             store.save_history(&h)?;
+        }
+        if let Some(d) = &log.delivered {
+            let mut all = store.topology()?;
+            if let Some(s) = all.networks.get_mut(&log.network) {
+                let known = s.unpack_bps.get(&self.destination).copied();
+                let learned = receive::learn(known, d.cached_bytes, d.cached_secs);
+                if let Some(bps) = learned.filter(|_| learned != known) {
+                    s.unpack_bps.insert(self.destination.clone(), bps);
+                    store.save_topology(&all)?;
+                }
+            }
         }
         if !c.local && !c.remote_eval {
             let mut all = store.topology()?;
@@ -2102,7 +2136,20 @@ fn switch(
 
     for (p, job, target) in &built {
         let name = &p.destination;
-        match job.activate(p, target, mode).and_then(|()| {
+        let clock = Instant::now();
+        let result = job.activate(p, target, mode);
+        let entry = Activation {
+            at: now()?,
+            project: p.flake.url.clone(),
+            host: name.clone(),
+            mode: format!("{mode:?}"),
+            secs: clock.elapsed().as_secs_f64(),
+            outcome: result.as_ref().map_or_else(last_line, |()| "done".into()),
+        };
+        if let Err(e) = store.log_activation(&entry) {
+            eprintln!("could not log this: {}", last_line(&e));
+        }
+        match result.and_then(|()| {
             if matches!(mode, Mode::Switch | Mode::Boot) {
                 store.save_switched(&p.flake.url, name, &p.flake.inputs)?;
             }

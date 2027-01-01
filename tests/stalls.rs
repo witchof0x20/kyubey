@@ -187,3 +187,46 @@ fn the_key_agent_ends_with_us() {
     drop(agent);
     assert!(std::os::unix::net::UnixStream::connect(&socket).is_err());
 }
+
+#[test]
+fn a_parking_place_disappears_with_us() {
+    use kyubey::transfer::PARKING;
+    use std::io::{BufRead, BufReader, Write};
+    let dir = tempfile::tempdir().unwrap();
+    let start = || {
+        let mut c = Command::new("bash");
+        c.env("KYUBEY_PARK", dir.path())
+            .args(["-c", PARKING, "kyubey", "1"]);
+        let mut c = c
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(c.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let place = std::path::PathBuf::from(line.trim());
+        assert!(place.is_dir() && place.starts_with(dir.path()));
+        std::fs::write(place.join("data"), "x").unwrap();
+        (c, place)
+    };
+    // The connection closes.
+    let (mut c, place) = start();
+    drop(c.stdin.take());
+    c.wait().unwrap();
+    assert!(!place.exists());
+    // It goes silent without closing.
+    let (mut c, place) = start();
+    for _ in 0..3 {
+        c.stdin.as_mut().unwrap().write_all(b"\n").unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(place.exists(), "still in use");
+    }
+    let since = Instant::now();
+    while place.exists() && since.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!place.exists());
+    c.wait().unwrap();
+}

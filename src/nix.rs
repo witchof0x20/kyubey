@@ -272,12 +272,26 @@ pub fn closure_on(host: &Remote, paths: &[&StorePath]) -> Result<Vec<StorePath>>
 }
 
 /// Have a host download paths from its own caches.
-pub fn substitute(host: &Remote, paths: &BTreeSet<StorePath>) -> Result<()> {
-    host.pipe(
+pub fn substitute<'a>(host: &Remote, paths: impl IntoIterator<Item = &'a StorePath>) -> Result<()> {
+    let input = join(paths);
+    host.patient(
+        "substitute",
         "xargs nix-store --realise >/dev/null",
-        join(paths).as_bytes(),
+        input.as_bytes(),
     )
-    .map(drop)
+}
+
+/// Total unpacked size of paths a host has.
+pub fn total_size(host: &Remote, paths: &[&StorePath]) -> Result<u64> {
+    if paths.is_empty() {
+        return Ok(0);
+    }
+    let out = host.pipe(
+        "xargs nix-store -q --size",
+        join(paths.iter().map(|p| p.as_str())).as_bytes(),
+    )?;
+    let sizes = out.lines().map(|l| l.trim().parse::<u64>());
+    sizes.sum::<Result<u64, _>>().context("reading path sizes")
 }
 
 pub fn export_command(paths: &[&StorePath]) -> String {

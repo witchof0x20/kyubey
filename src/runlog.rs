@@ -1,6 +1,10 @@
 //! What each run was expected to take and what it took. One JSON object per
 //! line in `runs.jsonl`, in the data dir; nothing is ever sent anywhere.
-use crate::{plan::Plan, types::HostName};
+use crate::{
+    plan::{Plan, START_SECS},
+    transfer::Delivered,
+    types::HostName,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -33,7 +37,21 @@ pub struct RunLog {
     pub fetch_bytes: u64,
     pub estimated: Phases,
     pub actual: Phases,
+    /// How the delivery went in detail.
+    #[serde(default)]
+    pub delivered: Option<Delivered>,
     /// "done", or why it ended.
+    pub outcome: String,
+}
+
+/// One line per activation in `activations.jsonl`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Activation {
+    pub at: u64,
+    pub project: String,
+    pub host: HostName,
+    pub mode: String,
+    pub secs: f64,
     pub outcome: String,
 }
 
@@ -42,7 +60,7 @@ pub fn estimate(p: &Plan) -> Phases {
     let c = &p.candidate;
     Phases {
         send: p.upload_secs + if c.remote_eval { c.eval_secs } else { 0.0 },
-        build: c.fetch_secs + p.build_secs,
+        build: c.fetch_secs + p.build_secs + START_SECS,
         deliver: c.delivery_secs,
     }
 }

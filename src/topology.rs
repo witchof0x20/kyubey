@@ -3,7 +3,7 @@ use crate::{
     exec::{Endpoint, Remote, Session, endpoint},
     gather,
     hosts::HostsFile,
-    nix,
+    nix, receive,
     run::shell_quote,
     state::Network,
     types::{CacheUrl, HostName, SshDest},
@@ -59,6 +59,9 @@ impl Topology {
             for (n, bps) in &other.cache_bps {
                 scan.cache_bps.entry(n.clone()).or_insert(*bps);
             }
+            for (n, bps) in &other.unpack_bps {
+                scan.unpack_bps.entry(n.clone()).or_insert(*bps);
+            }
             for (n, r) in &mut scan.reached {
                 if let Some(o) = other.reached.get(n).filter(|o| o.via == r.via) {
                     r.up_bps = r.up_bps.or(o.up_bps);
@@ -96,6 +99,9 @@ pub struct Scan {
     /// How fast each host downloads from a binary cache.
     #[serde(default)]
     pub cache_bps: BTreeMap<HostName, f64>,
+    /// How fast each one unpacks what it downloads.
+    #[serde(default)]
+    pub unpack_bps: BTreeMap<HostName, f64>,
     /// from -> to
     pub links: BTreeMap<HostName, BTreeMap<HostName, Link>>,
 }
@@ -283,6 +289,7 @@ pub fn scan(
         );
     }
 
+    let unpack_bps = unpack_speeds(session, &remotes, watch);
     let cache_bps = if speed {
         cache_speeds(session, &remotes, watch)
     } else {
@@ -324,6 +331,7 @@ pub fn scan(
         bssid: net.bssid.clone(),
         gateway: net.gateway.clone(),
         cache_bps,
+        unpack_bps,
         reached,
         links,
     }
@@ -335,6 +343,33 @@ fn last_line(e: &anyhow::Error) -> String {
         .last()
         .unwrap_or_default()
         .to_string()
+}
+
+/// From each host's own records, so this transfers next to nothing.
+fn unpack_speeds(
+    session: &Session,
+    remotes: &BTreeMap<HostName, Result<Remote>>,
+    watch: &dyn Watch,
+) -> BTreeMap<HostName, f64> {
+    let others = remotes
+        .iter()
+        .filter_map(|(n, r)| Some((n, r.as_ref().ok()?)));
+    std::thread::scope(|s| {
+        let jobs: Vec<_> = others
+            .chain([(session.local_name(), &Remote::Local)])
+            .map(|(n, r)| {
+                let job = s.spawn(move || {
+                    let bps = receive::speed(&r.pipe(receive::SCRIPT, b"").ok()?)?;
+                    watch.event(n, Event::Unpack { bps });
+                    Some(bps)
+                });
+                (n, job)
+            })
+            .collect();
+        jobs.into_iter()
+            .filter_map(|(n, j)| Some((n.clone(), j.join().expect("reading records panicked")?)))
+            .collect()
+    })
 }
 
 /// Downloads part of one large file from the public cache on every host.

@@ -451,6 +451,38 @@ impl Remote {
         self.check("the build", status)
     }
 
+    /// Run `command` (as for `pipe`) for as long as it needs, unless the host
+    /// goes away. It ends over there soon after we do.
+    pub fn patient(&self, key: &str, command: &str, input: &[u8]) -> Result<()> {
+        let mut c = match self {
+            Self::Local => self.command(command),
+            Self::Ssh { .. } => {
+                let words = [
+                    "sh", "-c", LEASE, "kyubey", key, "2", "10", "sh", "-c", command,
+                ];
+                let line: Vec<_> = words.iter().map(|w| shell_quote(w)).collect();
+                self.command(&format!("{REMOTE_PATH}exec {}", line.join(" ")))
+            }
+        };
+        c.stdin(Stdio::piped()).stdout(Stdio::null());
+        let mut child = c.spawn().context("starting ssh")?;
+        let mut stdin = child.stdin.take().expect("stdin is piped");
+        let renew = format!("{LEASE_DIR}; touch -c \"$d/kyubey-lease-{key}\"");
+        let status = std::thread::scope(|s| {
+            s.spawn(move || stdin.write_all(input).ok());
+            wait_watching(
+                &mut child,
+                self,
+                if matches!(self, Self::Local) {
+                    "true"
+                } else {
+                    &renew
+                },
+            )
+        })?;
+        self.check("the command", status)
+    }
+
     /// Run a local command that depends on `helper`, whose connections are
     /// not ours to watch: the Nix daemon makes them.
     pub fn with_helper(helper: &Self, args: &[String]) -> Result<()> {
