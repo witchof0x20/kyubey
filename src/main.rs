@@ -13,7 +13,7 @@ use kyubey::{
     reuse::cache_wins,
     run::{self, Delivery, Mode},
     state::{self, Network, Store},
-    timings::Timings,
+    timings::{Timings, slowness},
     topology::{self, Link, Scan},
     trust::{Trust, TrustDb, parse_own, parse_selection},
     types::{CacheUrl, HostName},
@@ -569,6 +569,8 @@ struct Detail {
     helpers: Vec<(HostName, Machine)>,
     /// Its caches are quicker than our uplink.
     use_cache: bool,
+    idle: f64,
+    slowness: f64,
 }
 
 /// Everything known after planning, and the connections to act on it.
@@ -759,7 +761,14 @@ fn prepare(
         .iter()
         .map(|(_, r, p)| (r, p.caches.as_slice()))
         .collect();
-    let (graph, transfers) = std::thread::scope(|s| {
+    let (graph, transfers, logs) = std::thread::scope(|s| {
+        let logs: Vec<_> = remotes
+            .iter()
+            .map(|r| match r {
+                Remote::Local => None,
+                r => Some(s.spawn(move || Timings::of_host(r))),
+            })
+            .collect();
         let graph = s.spawn(|| Graph::load(&target, &with_caches, able));
         let transfers = Closure::load(&target.drv_path).map(|closure| {
             let needs = std::thread::scope(|t| {
@@ -773,24 +782,58 @@ fn prepare(
             });
             (closure, needs)
         });
-        (graph.join().expect("graph walk panicked"), transfers)
+        let logs: Vec<Timings> = logs
+            .into_iter()
+            .map(|j| {
+                j.map_or_else(Timings::default, |j| {
+                    j.join().expect("log reading panicked")
+                })
+            })
+            .collect();
+        (graph.join().expect("graph walk panicked"), transfers, logs)
     });
     let graph = graph?;
     let (closure, transfers) = transfers?;
     let history = store.history()?;
+    // How long packages take, in terms of this machine: from our own logs, then
+    // the other machines', then Hydra's.
+    let our_cores = std::thread::available_parallelism().map_or(1.0, |n| n.get() as f64);
+    let wanted = graph.packages();
+    let mut comparable = wanted.clone();
+    comparable.extend(logs.iter().flat_map(Timings::packages));
+    let ours = Timings::load(&comparable);
+    let ratios: Vec<Option<f64>> = logs.iter().map(|l| l.ratio_to(&ours)).collect();
+    let mut timings = ours.clone();
+    for (log, ratio) in logs.iter().zip(&ratios) {
+        timings.fill_in(log, ratio.unwrap_or(1.0));
+    }
+    if cfg.hydra {
+        let unknown: BTreeSet<String> = graph
+            .compiled_packages()
+            .into_iter()
+            .filter(|p| timings.secs(p).is_none())
+            .collect();
+        if !unknown.is_empty()
+            && let Err(e) = ask_hydra(store, &flake, &system, unknown, &ours, &mut timings)
+        {
+            eprintln!("no build times from Hydra: {}", last_line(&e));
+        }
+    }
+    let past = Past {
+        timings,
+        cores: our_cores,
+    };
     let speeds: Vec<Speed> = ready
         .iter()
-        .map(|(n, _, p)| Speed {
+        .zip(&ratios)
+        .map(|((n, _, p), ratio)| Speed {
+            slowness: ratio.map_or(1.0, |r| slowness(r, f64::from(p.cpus), our_cores)),
             up_bps: scan.as_ref().and_then(|s| s.reached.get(n)?.up_bps),
             cache_bps: scan.as_ref().and_then(|s| s.cache_bps.get(n).copied()),
             cores: cores::expected(cores::limit(hosts.hosts.get(n), p), p),
             correction: history.correction(n),
         })
         .collect();
-    let past = Past {
-        timings: Timings::load(&graph.packages()),
-        cores: std::thread::available_parallelism().map_or(1.0, |n| n.get() as f64),
-    };
     let needs: Vec<Result<Need>> = std::thread::scope(|s| {
         let jobs: Vec<_> = transfers
             .into_iter()
@@ -847,7 +890,7 @@ fn prepare(
             },
             upload_bps: speed.up_bps,
             eval_secs: 0.0, // already evaluated here
-            cores: speed.cores,
+            cores: speed.power(),
             work: need.work.clone(),
             correction: speed.correction,
             fetch_secs: need.fetch_bytes as f64 / speed.cache_bps.unwrap_or(UNKNOWN_CACHE_BPS),
@@ -899,6 +942,8 @@ fn prepare(
                 limit,
                 helpers,
                 use_cache: cache_wins(speed.up_bps, speed.cache_bps),
+                idle: speed.cores,
+                slowness: speed.slowness,
             },
         );
     }
@@ -949,6 +994,35 @@ fn prepare(
     })
 }
 
+/// Fill in times for `unknown` packages, converted using packages that both we
+/// and Hydra have built.
+fn ask_hydra(
+    store: &Store,
+    flake: &Flake,
+    system: &str,
+    unknown: BTreeSet<String>,
+    ours: &Timings,
+    timings: &mut Timings,
+) -> Result<()> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let mut answers = store.hydra()?;
+    let found = answers.lookup(&unknown, flake, system, now)?;
+    // Our longest builds make the best comparison. Many are not in Nixpkgs.
+    let compare = ours
+        .longest()
+        .into_iter()
+        .take(200)
+        .map(String::from)
+        .collect();
+    let mut ratio = answers.saved(&compare, system).ratio_to(ours);
+    if ratio.is_none() {
+        ratio = answers.lookup(&compare, flake, system, now)?.ratio_to(ours);
+    }
+    store.save_hydra(&answers)?;
+    timings.fill_in(&found, ratio.unwrap_or(1.0));
+    Ok(())
+}
+
 const SHOWN: usize = 4;
 /// Assumed until a scan has measured it.
 const UNKNOWN_CACHE_BPS: f64 = 10e6;
@@ -962,6 +1036,8 @@ impl Prepared {
                 need,
                 limit,
                 helpers,
+                idle,
+                slowness,
                 ..
             } = &self.details[&c.builder];
             let how = match (c.local, c.remote_eval, &c.offload) {
@@ -985,7 +1061,12 @@ impl Prepared {
             let cores = limit.map_or("host's nix.conf decides".into(), |l| {
                 format!("limited to {l}")
             });
-            println!("     cores   {cores}, about {:.0} idle now", c.cores);
+            let pace = match slowness {
+                s if *s > 1.15 => format!(", each {s:.1}x slower than here"),
+                s if *s < 0.87 => format!(", each {:.1}x faster than here", 1.0 / s),
+                _ => String::new(),
+            };
+            println!("     cores   {cores}, about {idle:.0} idle now{pace}");
             if let Some(o) = &c.offload {
                 println!(
                     "     there   {} of them on {}, {} to move them and their results",
@@ -1018,7 +1099,7 @@ impl Prepared {
                 (_, false) => format!(", {} of locked inputs", bytes(need.self_fetch)),
             };
             println!(
-                "     fetch   at least {} from caches{inputs}",
+                "     fetch   {} from caches{inputs}",
                 bytes(need.fetch_bytes)
             );
             if c.remote_eval && self.flake.private_inputs > 0 {

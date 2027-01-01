@@ -7,6 +7,10 @@ pub const BIG_PARALLEL_CORE_SECS: f64 = 3600.0;
 /// One core each.
 pub const REPACKAGE_SECS: f64 = 10.0;
 pub const TRIVIAL_SECS: f64 = 0.5;
+/// A busy or slow machine still gets somewhere.
+pub const MIN_POWER: f64 = 0.2;
+/// Plans this close, as a fraction, are equally good.
+const SAME: f64 = 0.05;
 /// Below this, answering a question takes longer than picking wrong.
 const WORTH_ASKING_SECS: f64 = 60.0;
 /// Assumed when a link has never been measured.
@@ -45,6 +49,7 @@ pub struct Candidate {
     /// Bytes per second from here to the builder, if measured.
     pub upload_bps: Option<f64>,
     pub eval_secs: f64,
+    /// Free cores, counted in cores of this machine.
     pub cores: f64,
     /// Actual over guessed build time on this builder so far.
     pub correction: f64,
@@ -61,14 +66,14 @@ impl Candidate {
     fn own_secs(&self) -> f64 {
         let moved = self.offload.as_ref().map_or(0.0, |o| o.core_secs);
         let small = self.work.trivial as f64 * TRIVIAL_SECS;
-        ((self.work.heavy_core_secs - moved).max(0.0) + small) / self.cores.max(1.0)
+        ((self.work.heavy_core_secs - moved).max(0.0) + small) / self.cores.max(MIN_POWER)
     }
 
     pub fn guessed_build_secs(&self) -> f64 {
         match &self.offload {
             None => self.own_secs().max(self.work.chain_secs),
             Some(o) => {
-                let theirs = o.core_secs / o.cores.max(1.0) + o.transfer_secs;
+                let theirs = o.core_secs / o.cores.max(MIN_POWER) + o.transfer_secs;
                 self.own_secs().max(theirs).max(o.chain_secs)
             }
         }
@@ -131,6 +136,12 @@ pub fn rank(candidates: Vec<Candidate>, cfg: &Config) -> Vec<Plan> {
         })
         .collect();
     plans.sort_by(|a, b| a.score.total_cmp(&b.score));
+    // The estimates are not that precise, and staying here moves nothing.
+    let limit = plans.first().map_or(0.0, |p| p.score * (1.0 + SAME));
+    let stay = |p: &Plan| p.candidate.local && !p.candidate.on_battery && p.score <= limit;
+    if let Some(i) = plans.iter().position(stay) {
+        plans[..=i].rotate_right(1);
+    }
     plans
 }
 

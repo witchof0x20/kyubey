@@ -227,3 +227,24 @@ fn a_close_call_goes_to_this_machine_unless_on_battery() {
         Decision::Ask(_)
     ));
 }
+
+#[test]
+fn practically_equal_plans_stay_here() {
+    let cfg = Config::default();
+    let other = |delay| Candidate {
+        delivery_secs: delay,
+        ..cand("other")
+    };
+    let here = |battery| Candidate {
+        eval_secs: 3.0,
+        ..here(None, battery)
+    };
+    let first = |v| rank(v, &cfg)[0].candidate.builder.to_string();
+    assert_eq!(first(vec![other(0.0), here(false)]), "laptop");
+    assert_eq!(first(vec![other(0.0), here(true)]), "other");
+    let slower = Candidate {
+        eval_secs: 10.0,
+        ..here(false)
+    };
+    assert_eq!(first(vec![other(0.0), slower]), "other");
+}

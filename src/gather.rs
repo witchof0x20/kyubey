@@ -5,12 +5,12 @@ use crate::{
     machines::{HEAVY, Machine, Req},
     nix::{self, Flake, PathInfo, Target},
     plan::{
-        BIG_PARALLEL_CORE_SECS, HEAVY_CORE_SECS, Offload, REPACKAGE_SECS, TRIVIAL_SECS,
+        BIG_PARALLEL_CORE_SECS, HEAVY_CORE_SECS, MIN_POWER, Offload, REPACKAGE_SECS, TRIVIAL_SECS,
         UNKNOWN_BPS, Work,
     },
     probe::Probe,
     reuse::{Node, cache_wins, pick},
-    timings::{Timings, package},
+    timings::{TYPICAL_WIDTH, Timings, package},
     types::{CacheUrl, HostName, StorePath},
 };
 use anyhow::{Context, Result, anyhow};
@@ -29,13 +29,18 @@ impl Closure {
     }
 }
 
+struct Cached {
+    download_size: u64,
+    references: Vec<StorePath>,
+}
+
 /// The part of the build graph that some host would have to build.
 pub struct Graph {
     root: StorePath,
     /// Derivations with an output that some host lacks and none of its caches has.
     uncached: HashMap<StorePath, Drv>,
     /// What each cache has of the outputs some host lacks, with download sizes.
-    cached: HashMap<CacheUrl, HashMap<StorePath, u64>>,
+    cached: HashMap<CacheUrl, HashMap<StorePath, Cached>>,
     /// Each host's caches, best first.
     caches: Vec<Vec<CacheUrl>>,
     /// derivation -> output name -> path, for everything visited.
@@ -129,6 +134,7 @@ impl Graph {
                 }
             }
         }
+        g.follow_references(hosts);
         Ok(g)
     }
 
@@ -145,9 +151,60 @@ impl Graph {
         if self.refused.contains(path) {
             return None;
         }
+        Some(self.in_cache(i, path)?.download_size)
+    }
+
+    fn in_cache(&self, i: usize, path: &StorePath) -> Option<&Cached> {
         self.caches[i]
             .iter()
-            .find_map(|c| self.cached.get(c)?.get(path).copied())
+            .find_map(|c| self.cached.get(c)?.get(path))
+    }
+
+    /// Find out about everything that cached paths need in turn.
+    fn follow_references(&mut self, hosts: &[(&Remote, &[CacheUrl])]) {
+        let mut seen: HashSet<StorePath> = self
+            .cached
+            .values()
+            .flat_map(|m| m.keys().cloned())
+            .collect();
+        loop {
+            let all = self
+                .cached
+                .values()
+                .flat_map(|m| m.values())
+                .flat_map(|c| &c.references);
+            let next: BTreeSet<StorePath> = all.filter(|p| !seen.contains(*p)).cloned().collect();
+            if next.is_empty() {
+                return;
+            }
+            self.ask_hosts(hosts, &next);
+            self.ask_caches(hosts, &next);
+            seen.extend(next);
+        }
+    }
+
+    /// Bytes host `i` downloads to get `paths` and all they need.
+    fn download_bytes<'a>(
+        &'a self,
+        i: usize,
+        paths: impl IntoIterator<Item = &'a StorePath>,
+    ) -> u64 {
+        let Ok(missing) = &self.missing[i] else {
+            return 0;
+        };
+        closure_bytes(paths, |p| {
+            let c = self.in_cache(i, p).filter(|_| missing.contains(p))?;
+            Some((c.download_size, c.references.as_slice()))
+        })
+    }
+
+    /// Packages that would be compiled somewhere.
+    pub fn compiled_packages(&self) -> BTreeSet<String> {
+        self.uncached
+            .iter()
+            .filter(|(_, d)| !(d.is_trivial() || d.is_fixed_output() || d.is_repackaging()))
+            .map(|(p, _)| package_of(p).to_string())
+            .collect()
     }
 
     /// Ask each cache about what the hosts using it lack. From here if this
@@ -174,7 +231,15 @@ impl Graph {
             match nix::cache_infos(asker, &wanted, cache) {
                 Ok(found) => {
                     let known = self.cached.entry(cache.clone()).or_default();
-                    known.extend(found.into_iter().map(|(p, i)| (p, i.download_size)));
+                    known.extend(found.into_iter().map(|(p, i)| {
+                        (
+                            p,
+                            Cached {
+                                download_size: i.download_size,
+                                references: i.references,
+                            },
+                        )
+                    }));
                 }
                 // Nix would also carry on without it.
                 Err(e) => {
@@ -212,6 +277,24 @@ impl Graph {
 
 pub const PUBLIC_CACHE: &str = "https://cache.nixos.org";
 
+/// Total size of `start` and everything it refers to, each path once. `info`
+/// gives size and references, or `None` for paths that need no download.
+pub fn closure_bytes<'a>(
+    start: impl IntoIterator<Item = &'a StorePath>,
+    info: impl Fn(&StorePath) -> Option<(u64, &'a [StorePath])>,
+) -> u64 {
+    let mut seen: HashSet<&StorePath> = start.into_iter().collect();
+    let mut todo: Vec<&StorePath> = seen.iter().copied().collect();
+    let mut total = 0;
+    while let Some(p) = todo.pop() {
+        if let Some((size, references)) = info(p) {
+            total += size;
+            todo.extend(references.iter().filter(|r| seen.insert(r)));
+        }
+    }
+    total
+}
+
 pub fn read_drv(p: &StorePath) -> Result<Drv> {
     let bytes = std::fs::read(p.as_str()).with_context(|| format!("reading {p}"))?;
     // Only environment values may be non-UTF-8, and those we use are ASCII.
@@ -223,7 +306,16 @@ pub struct Speed {
     pub up_bps: Option<f64>,
     pub cache_bps: Option<f64>,
     pub cores: f64,
+    /// How much longer one of its cores takes than one of ours.
+    pub slowness: f64,
     pub correction: f64,
+}
+
+impl Speed {
+    /// Its free cores, counted in cores of this machine.
+    pub fn power(&self) -> f64 {
+        self.cores / self.slowness
+    }
 }
 
 fn package_of(drv: &StorePath) -> &str {
@@ -233,7 +325,7 @@ fn package_of(drv: &StorePath) -> &str {
 /// Earlier builds on this machine, to estimate the next ones by.
 pub struct Past {
     pub timings: Timings,
-    /// Cores here, which those timings had available.
+    /// Cores here. All timings are in terms of this machine.
     pub cores: f64,
 }
 
@@ -273,7 +365,7 @@ impl Step {
         // How many cores it keeps busy is a guess either way.
         let width = match (marked, compiles) {
             (true, _) => past.cores,
-            (false, true) => past.cores.min(4.0),
+            (false, true) => past.cores.min(TYPICAL_WIDTH),
             (false, false) => 1.0,
         };
         // How long a download took before says little about the next one.
@@ -299,8 +391,8 @@ impl Step {
         }
     }
 
-    pub fn secs(&self, cores: f64) -> f64 {
-        self.core_secs / self.width.min(cores.max(1.0))
+    pub fn secs(&self, on: &Speed) -> f64 {
+        self.core_secs * on.slowness / self.width.min(on.cores.max(1.0))
     }
 }
 
@@ -461,6 +553,7 @@ impl Need {
         let mut inputs: Vec<Vec<usize>> = Vec::new();
         let mut fetches: Vec<Vec<&StorePath>> = Vec::new();
         let mut roots = Vec::new();
+        let mut root_fetches: Vec<&StorePath> = Vec::new();
         let mut todo: Vec<(Option<usize>, &StorePath, &String)> = g.outputs[&g.root]
             .keys()
             .map(|o| (None, &g.root, o))
@@ -470,10 +563,10 @@ impl Need {
             if !missing.contains(out) {
                 continue;
             }
-            if let Some(size) = g.cached_for(index, out) {
+            if g.cached_for(index, out).is_some() {
                 match parent {
                     Some(p) => fetches[p].push(out),
-                    None => self.fetch_bytes += size,
+                    None => root_fetches.push(out),
                 }
                 continue;
             }
@@ -513,7 +606,7 @@ impl Need {
             .flatten()
             .enumerate()
             .map(|(id, step)| Node {
-                build_secs: step.core_secs / speed.cores.max(1.0) * speed.correction,
+                build_secs: step.core_secs / speed.power().max(MIN_POWER) * speed.correction,
                 inputs: std::mem::take(&mut inputs[id]),
                 upload: here.uploads(&wanted[id]),
             })
@@ -527,7 +620,7 @@ impl Need {
             sent.extend(nodes[id].upload.iter().flatten().copied());
             self.reuse.extend(wanted[id].iter().map(|p| (*p).clone()));
         }
-        let mut fetched = HashSet::new();
+        let mut fetched = root_fetches;
         let order: HashMap<usize, usize> = picked
             .build
             .iter()
@@ -535,9 +628,7 @@ impl Need {
             .map(|(new, old)| (*old, new))
             .collect();
         for id in picked.build {
-            for out in fetches[id].iter().filter(|o| fetched.insert(**o)) {
-                self.fetch_bytes += g.cached_for(index, out).unwrap_or(0);
-            }
+            fetched.extend(&fetches[id]);
             let mut step = steps[id].take().expect("each step is built once");
             step.inputs = nodes[id]
                 .inputs
@@ -547,7 +638,8 @@ impl Need {
             self.add(&step, probe);
             self.steps.push(step);
         }
-        self.work.chain_secs = chain_secs(&self.steps, |i| self.steps[i].secs(speed.cores));
+        self.fetch_bytes = g.download_bytes(index, fetched);
+        self.work.chain_secs = chain_secs(&self.steps, |i| self.steps[i].secs(speed));
         self.reuse_bytes = sent.iter().map(|i| here.sizes[*i]).sum();
         self.heavy.sort();
         Ok(())
@@ -629,16 +721,16 @@ impl Need {
         let up_secs = (up as f64 + between.iter().map(size).sum::<f64>()) / up_bps;
         let chain = chain_secs(&self.steps, |i| {
             if moved.contains(&i) {
-                self.steps[i].secs(there.cores) + down(&i)
+                self.steps[i].secs(there) + down(&i)
             } else {
-                self.steps[i].secs(here.cores)
+                self.steps[i].secs(here)
             }
         });
         Ok(Some(Offload {
             to: name.clone(),
             core_secs: moved.iter().map(|i| self.steps[*i].core_secs).sum(),
             heavy: moved.iter().filter(|i| self.steps[**i].heavy).count(),
-            cores: there.cores,
+            cores: there.power(),
             transfer_secs: up_secs + moved.iter().map(down).sum::<f64>(),
             chain_secs: up_secs + chain,
         }))

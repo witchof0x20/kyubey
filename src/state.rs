@@ -1,5 +1,5 @@
 //! Files kyubey writes, under the XDG data dir. Private to the user.
-use crate::{history::History, topology::Topology, trust::TrustDb};
+use crate::{history::History, hydra::Answers, topology::Topology, trust::TrustDb};
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use std::{
@@ -92,6 +92,15 @@ impl Store {
             Some(t) => serde_json::from_str(&t).context("in builds.json"),
             None => Ok(History::default()),
         }
+    }
+    pub fn hydra(&self) -> Result<Answers> {
+        match self.read("hydra.json")? {
+            Some(t) => serde_json::from_str(&t).context("in hydra.json"),
+            None => Ok(Answers::default()),
+        }
+    }
+    pub fn save_hydra(&self, a: &Answers) -> Result<()> {
+        self.write("hydra.json", &serde_json::to_string_pretty(a)?)
     }
     pub fn save_history(&self, h: &History) -> Result<()> {
         self.write("builds.json", &serde_json::to_string(h)?)

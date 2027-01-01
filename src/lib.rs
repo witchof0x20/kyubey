@@ -11,6 +11,7 @@ pub mod exec;
 pub mod gather;
 pub mod history;
 pub mod hosts;
+pub mod hydra;
 pub mod machines;
 pub mod nix;
 pub mod plan;

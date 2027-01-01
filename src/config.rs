@@ -15,6 +15,9 @@ pub struct Config {
     pub close_margin: f64,
     /// How much worse building here on battery counts than it would on AC.
     pub battery_penalty: f64,
+    /// Look up build times on hydra.nixos.org for Nixpkgs packages that none of
+    /// our machines have built. Hydra sees their names.
+    pub hydra: bool,
 }
 
 impl Default for Config {
@@ -24,6 +27,7 @@ impl Default for Config {
             ask_upload_mb: 200,
             close_margin: 0.2,
             battery_penalty: 3.0,
+            hydra: false,
         }
     }
 }

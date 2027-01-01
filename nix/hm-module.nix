@@ -46,6 +46,15 @@ in
             default = 3.0;
             description = "How many times worse a local build counts while on battery.";
           };
+          hydra = lib.mkOption {
+            type = lib.types.bool;
+            default = false;
+            description = ''
+              Look up build times on hydra.nixos.org for packages that none of
+              your machines have built. This tells Hydra their names. Only names
+              that exist in Nixpkgs are sent.
+            '';
+          };
         };
       };
       default = { };

@@ -372,3 +372,81 @@ fn timings_come_from_build_logs() {
     assert_eq!(t.secs("a"), Some(130.0));
     assert_eq!(t.secs("b"), None);
 }
+
+#[test]
+fn machine_speed_comes_from_shared_packages() {
+    let here = Timings::from_samples([
+        ("a", 10.0),
+        ("b", 20.0),
+        ("c", 100.0),
+        ("tiny", 0.1),
+        ("d", 50.0),
+    ]);
+    let there = Timings::from_samples([
+        ("a", 30.0),
+        ("b", 60.0),
+        ("c", 300.0),
+        ("tiny", 9.0),
+        ("x", 1.0),
+    ]);
+    assert_eq!(there.ratio_to(&here), Some(3.0));
+    let few = Timings::from_samples([("a", 30.0), ("b", 60.0)]);
+    assert_eq!(few.ratio_to(&here), None, "two packages prove nothing");
+    // Times from elsewhere are converted, and never replace our own.
+    let mut t = Timings::from_samples([("a", 10.0)]);
+    t.fill_in(&Timings::from_samples([("a", 99.0), ("x", 30.0)]), 3.0);
+    assert_eq!((t.secs("a"), t.secs("x")), (Some(10.0), Some(10.0)));
+}
+
+#[test]
+fn slowness_allows_for_core_counts() {
+    use kyubey::timings::slowness;
+    assert_eq!(slowness(3.0, 16.0, 16.0), 3.0);
+    // Two cores instead of the four a package can use explain half of it.
+    assert_eq!(slowness(3.0, 2.0, 16.0), 1.5);
+    assert!(slowness(1e6, 16.0, 16.0) <= 5.0);
+}
+
+#[test]
+fn remote_log_listing() {
+    let h = "0".repeat(30);
+    let text = format!(
+        "100 160 /nix/var/log/nix/drvs/ab/{h}-foo-1.2.drv.bz2\n0 50 /nix/var/log/nix/drvs/ab/{h}-bar-1.drv.bz2\nnonsense\n100 90 /x/{h}-baz-1.drv.bz2\n"
+    );
+    let t = Timings::from_listing(&text);
+    assert_eq!(t.secs("foo"), Some(60.0));
+    assert!(t.secs("bar").is_none() && t.secs("baz").is_none());
+}
+
+#[test]
+fn hydra_answers() {
+    use kyubey::hydra::{askable, build_secs};
+    let b = |finished, status: i32, start, stop| {
+        format!(
+            r#"{{"finished":{finished},"buildstatus":{status},"starttime":{start},"stoptime":{stop},"nixname":"x"}}"#
+        )
+    };
+    assert_eq!(build_secs(&b(1, 0, 100, 275)), Some(175.0));
+    assert_eq!(
+        build_secs(&b(1, 0, 100, 100)),
+        None,
+        "already built: says nothing"
+    );
+    assert_eq!(build_secs(&b(1, 1, 100, 275)), None, "failed");
+    assert_eq!(build_secs(&b(0, 0, 100, 275)), None, "still running");
+    assert_eq!(build_secs("<html>"), None);
+    for bad in ["", "a b", "a/../b", "x\"", "${x}", "-a"] {
+        assert!(!askable(bad), "{bad:?}");
+    }
+    assert!(askable("firefox-unwrapped"));
+}
+
+#[test]
+fn downloads_count_each_path_once() {
+    let path = |c: &str| StorePath::try_from(format!("/nix/store/{}-x", c.repeat(32))).unwrap();
+    let (a, b, c) = (path("a"), path("b"), path("c"));
+    let refs = [a.clone(), b.clone(), c.clone()];
+    // a and b need each other and c; c is already there.
+    let info = |p: &StorePath| (*p != c).then_some((10, refs.as_slice()));
+    assert_eq!(kyubey::gather::closure_bytes([&a, &a, &b], info), 20);
+}

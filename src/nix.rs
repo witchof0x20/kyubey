@@ -27,6 +27,8 @@ pub struct Flake {
     pub fetchable: BTreeMap<String, Value>,
     /// Locked inputs that may need this machine's files or credentials.
     pub private_inputs: usize,
+    /// The newest Nixpkgs among the inputs.
+    pub nixpkgs: Option<String>,
 }
 
 pub fn flake(flake_ref: &str) -> Result<Flake> {
@@ -65,7 +67,23 @@ pub fn flake(flake_ref: &str) -> Result<Flake> {
             _ => private_inputs += 1,
         }
     }
+    let nixpkgs = nodes
+        .values()
+        .filter_map(|n| n.get("locked"))
+        .filter(|l| {
+            let is = |k: &str, want: &str| {
+                l.get(k)
+                    .and_then(Value::as_str)
+                    .is_some_and(|v| v.eq_ignore_ascii_case(want))
+            };
+            is("type", "github") && is("owner", "nixos") && is("repo", "nixpkgs")
+        })
+        .max_by_key(|l| l.get("lastModified").and_then(Value::as_u64))
+        .and_then(|l| l.get("rev")?.as_str())
+        .filter(|r| r.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(|r| format!("github:NixOS/nixpkgs/{r}"));
     Ok(Flake {
+        nixpkgs,
         url: m.resolved_url,
         source: m.path,
         fetchable,

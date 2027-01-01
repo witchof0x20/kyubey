@@ -59,3 +59,22 @@ fn remote_cache_query() {
     let found = nix::cache_infos(&from, &asked, &cache).unwrap();
     assert_eq!(found.keys().collect::<Vec<_>>(), [&cached]);
 }
+
+/// Asks hydra.nixos.org about two well-known packages. Needs KYUBEY_FLAKE.
+#[test]
+#[ignore]
+fn hydra_lookup() {
+    let flake = nix::flake(&std::env::var("KYUBEY_FLAKE").unwrap()).unwrap();
+    let names = ["ripgrep", "firefox-unwrapped", "surely-not-in-nixpkgs"]
+        .map(String::from)
+        .into();
+    let mut answers = kyubey::hydra::Answers::default();
+    let t = answers.lookup(&names, &flake, "x86_64-linux", 1).unwrap();
+    assert!(t.secs("firefox-unwrapped").unwrap() > t.secs("ripgrep").unwrap());
+    assert!(t.secs("surely-not-in-nixpkgs").is_none());
+    let saved = serde_json::to_string(&answers).unwrap();
+    assert!(
+        saved.contains("surely-not-in-nixpkgs"),
+        "remembered, so not checked again"
+    );
+}

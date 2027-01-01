@@ -22,8 +22,13 @@ It runs the best plan by itself when that is clear-cut, and asks when plans over
 a minute long are close, when it would compile on battery, or when it would upload a lot. `--yes`
 and `--on HOST` skip the question. Nothing skips trust.
 
-Build times come from the logs Nix keeps of earlier builds on this machine, and
-are guesses only for packages it has never built. Estimates include downloading,
+Build times come from the logs Nix keeps of earlier builds, whatever the version:
+first on this machine, then on your other hosts. Packages that two machines have
+both built show how fast they are relative to each other, and times are converted
+accordingly. With `settings.hydra = true`, packages that none of them has built
+are looked up on hydra.nixos.org, which then sees their names. Names that are not
+in Nixpkgs are never sent.
+Estimates include downloading,
 bringing results back, and steps that have to wait for each other. They are still
 rough, and corrected per host as kyubey records real builds.
 
