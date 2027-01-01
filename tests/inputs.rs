@@ -125,7 +125,7 @@ fn config() {
     }
 }
 
-const PROBE: &str = "kyubey-probe=1\nkernel=Linux\ncpus=16\nload=4.35\nidle_pct=62.5\ndisk_free_kb=1000\nbattery=0\nnix.system=x86_64-linux\nnix.extra-platforms=i686-linux\nnix.max-jobs=16\nnix.system-features=kvm big-parallel\ntrusted=1\nbuilders=\nend=1\n";
+const PROBE: &str = "kyubey-probe=1\nkernel=Linux\ncpus=16\nload=4.35\nidle_pct=62.5\ndisk_free_kb=1000\nbattery=0\nnix.system=x86_64-linux\nnix.extra-platforms=i686-linux\nnix.max-jobs=16\nnix.system-features=kvm big-parallel\ntrusted=1\nbuilders=\nsubstituters=https://cache.nixos.org/ http://home.lan:5000 -bad file:///x\nend=1\n";
 
 #[test]
 fn probe() {
@@ -133,6 +133,11 @@ fn probe() {
     assert_eq!((p.cpus, p.on_battery), (16, false));
     assert!(p.supports_system("i686-linux") && !p.supports_system("aarch64-linux"));
     assert!(p.features.contains("kvm"));
+    // Trailing slashes do not make a different cache; only web caches count.
+    assert_eq!(
+        p.caches.iter().map(|c| c.as_str()).collect::<Vec<_>>(),
+        ["https://cache.nixos.org", "http://home.lan:5000"]
+    );
     // Truncated, duplicated, unknown and out-of-range input.
     assert!(Probe::parse(PROBE.strip_suffix("end=1\n").unwrap()).is_err());
     assert!(Probe::parse(&PROBE.replace("cpus=16", "cpus=16\ncpus=16")).is_err());

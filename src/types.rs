@@ -60,6 +60,21 @@ checked_string!(
     |s| word(s, b"._-:")
 );
 checked_string!(
+    /// A login name.
+    UserName,
+    |s| word(s, b"._-")
+);
+checked_string!(
+    /// A binary cache Nix can be asked about over HTTP, without a trailing slash.
+    CacheUrl,
+    |s| {
+        let rest = s
+            .strip_prefix("https://")
+            .or_else(|| s.strip_prefix("http://"));
+        rest.is_some_and(|r| word(r, b"._-:/?=&%~") && !r.ends_with('/'))
+    }
+);
+checked_string!(
     /// A top-level path in /nix/store.
     StorePath,
     |s| {

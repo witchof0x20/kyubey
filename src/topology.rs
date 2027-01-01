@@ -1,9 +1,12 @@
 //! Which hosts can reach which, and how fast, per network we were on.
 use crate::{
     exec::{Endpoint, Remote, Session, endpoint},
+    gather,
     hosts::HostsFile,
+    nix,
+    run::shell_quote,
     state::Network,
-    types::{HostName, SshDest},
+    types::{CacheUrl, HostName, SshDest},
 };
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -52,6 +55,9 @@ impl Topology {
         let mut found = exact.into_iter().chain(others);
         let mut scan = found.next()?.clone();
         for other in found {
+            for (n, bps) in &other.cache_bps {
+                scan.cache_bps.entry(n.clone()).or_insert(*bps);
+            }
             for (n, r) in &mut scan.reached {
                 if let Some(o) = other.reached.get(n).filter(|o| o.via == r.via) {
                     r.up_bps = r.up_bps.or(o.up_bps);
@@ -86,6 +92,9 @@ pub struct Scan {
     pub gateway: Option<String>,
     /// Hosts this machine reached.
     pub reached: BTreeMap<HostName, Reach>,
+    /// How fast each host downloads from a binary cache.
+    #[serde(default)]
+    pub cache_bps: BTreeMap<HostName, f64>,
     /// from -> to
     pub links: BTreeMap<HostName, BTreeMap<HostName, Link>>,
 }
@@ -240,6 +249,12 @@ pub fn scan(session: &Session, hosts: &HostsFile, speed: bool, now: u64, net: &N
         }
     }
 
+    let cache_bps = if speed {
+        cache_speeds(session, &remotes)
+    } else {
+        BTreeMap::new()
+    };
+
     // One host at a time: parallel transfers would compete for our own uplink.
     let mut reached = BTreeMap::new();
     for (n, r) in &remotes {
@@ -274,7 +289,64 @@ pub fn scan(session: &Session, hosts: &HostsFile, speed: bool, now: u64, net: &N
         ssid: net.ssid.clone(),
         bssid: net.bssid.clone(),
         gateway: net.gateway.clone(),
+        cache_bps,
         reached,
         links,
     }
+}
+
+/// Downloads part of one large file from the public cache on every host.
+fn cache_speeds(
+    session: &Session,
+    remotes: &BTreeMap<HostName, Result<Remote>>,
+) -> BTreeMap<HostName, f64> {
+    let url = match test_file() {
+        Ok(u) => u,
+        Err(e) => {
+            eprintln!("not measuring cache speed: {e:#}");
+            return BTreeMap::new();
+        }
+    };
+    // curl reports the speed even when the time limit stops it.
+    let command = format!(
+        "curl -s -o /dev/null --max-time 5 -w '%{{http_code}} %{{speed_download}}' {} || true",
+        shell_quote(&url)
+    );
+    let measure = |r: &Remote| -> Option<f64> {
+        let out = r.pipe(&command, b"").ok()?;
+        let (code, bps) = out.trim().split_once(' ')?;
+        let bps: f64 = bps.parse().ok()?;
+        (code == "200" && bps.is_finite() && bps > 0.0).then_some(bps)
+    };
+    let local = (session.local_name(), &Remote::Local);
+    let all = remotes
+        .iter()
+        .filter_map(|(n, r)| Some((n, r.as_ref().ok()?)));
+    std::thread::scope(|s| {
+        let jobs: Vec<_> = all
+            .chain([local])
+            .map(|(n, r)| (n, s.spawn(move || measure(r))))
+            .collect();
+        jobs.into_iter()
+            .filter_map(|(n, j)| Some((n.clone(), j.join().expect("speed test panicked")?)))
+            .collect()
+    })
+}
+
+/// A file of at least 20 MB, taken from what this system already uses.
+fn test_file() -> Result<String> {
+    let system = std::fs::canonicalize("/run/current-system/sw").context("finding a test file")?;
+    let system = system.to_str().context("odd system path")?.to_string();
+    let big: std::collections::BTreeSet<_> = nix::local_closure([&system.try_into()?])?
+        .into_values()
+        .filter(|i| (100_000_000..1_000_000_000).contains(&i.nar_size))
+        .map(|i| i.path)
+        .take(16)
+        .collect();
+    let cache: CacheUrl = gather::PUBLIC_CACHE.to_string().try_into()?;
+    nix::cache_infos(&Remote::Local, &big, &cache)?
+        .into_values()
+        .find(|i| i.download_size > 20_000_000 && !i.url.is_empty())
+        .map(|i| format!("{cache}/{}", i.url))
+        .context("no large cached file to test with")
 }

@@ -5,6 +5,7 @@
 
 pub mod config;
 pub mod cores;
+pub mod direct;
 pub mod drv;
 pub mod exec;
 pub mod gather;
@@ -14,6 +15,7 @@ pub mod machines;
 pub mod nix;
 pub mod plan;
 pub mod probe;
+pub mod reuse;
 pub mod run;
 pub mod state;
 pub mod topology;

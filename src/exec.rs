@@ -2,7 +2,7 @@
 use crate::{
     hosts::HostsFile,
     run::shell_quote,
-    types::{Address, HostName, SshDest},
+    types::{Address, HostName, SshDest, UserName},
 };
 use anyhow::{Context, Result, bail};
 use std::{
@@ -74,6 +74,11 @@ impl Session {
             dir,
             local_name: short.try_into()?,
         })
+    }
+
+    /// Private to us, for sockets.
+    pub fn dir(&self) -> &std::path::Path {
+        &self.dir
     }
 
     pub fn local_name(&self) -> &HostName {
@@ -265,6 +270,7 @@ impl Remote {
 pub struct Endpoint {
     pub address: Address,
     pub port: u16,
+    pub user: UserName,
     /// Only reachable through another host or a local proxy, so the address
     /// means nothing to other machines.
     pub jumped: bool,
@@ -283,6 +289,7 @@ pub fn endpoint(dest: &SshDest) -> Result<Endpoint> {
     let jumped = set("proxyjump") || set("proxycommand") || address.as_str() == "localhost";
     Ok(Endpoint {
         address,
+        user: get("user").context("no user")?.to_string().try_into()?,
         port: get("port").context("no port")?.parse()?,
         jumped,
     })

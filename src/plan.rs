@@ -4,9 +4,11 @@ use crate::{config::Config, types::HostName};
 /// Guesses until real build timings are recorded.
 pub const HEAVY_CORE_SECS: f64 = 300.0;
 pub const BIG_PARALLEL_CORE_SECS: f64 = 3600.0;
-const TRIVIAL_SECS: f64 = 0.5;
+pub const TRIVIAL_SECS: f64 = 0.5;
+/// Below this, answering a question takes longer than picking wrong.
+const WORTH_ASKING_SECS: f64 = 60.0;
 /// Assumed when a link has never been measured.
-const UNKNOWN_BPS: f64 = 1e6;
+pub const UNKNOWN_BPS: f64 = 1e6;
 
 #[derive(Clone, Debug, Default)]
 pub struct Work {
@@ -95,6 +97,7 @@ pub fn decide(plans: &[Plan], cfg: &Config) -> Decision {
     // Two ways of using the same builder are not worth a question.
     if let Some(next) = plans.iter().find(|p| p.candidate.builder != c.builder)
         && next.score <= best.score * (1.0 + cfg.close_margin)
+        && best.score > WORTH_ASKING_SECS
     {
         why.push(format!("{} is about as good", next.candidate.builder));
     }

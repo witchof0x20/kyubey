@@ -18,14 +18,26 @@ kyubey plan build .#foo      show the options only
 kyubey plan switch [HOST]
 ```
 
-It runs the best plan by itself when that is clear-cut, and asks when plans are
-close, when it would compile on battery, or when it would upload a lot. `--yes`
+It runs the best plan by itself when that is clear-cut, and asks when plans over
+a minute long are close, when it would compile on battery, or when it would upload a lot. `--yes`
 and `--on HOST` skip the question. Nothing skips trust.
 
 Times are rough guesses, corrected per host as kyubey records real builds.
 
 Hosts that the flake lists under `deploy.nodes` are activated with deploy-rs,
-others with `nixos-rebuild` on the host itself. Macs cannot be switched yet.
+others with `nixos-rebuild` on the host itself. Macs are activated the way
+`darwin-rebuild switch` does it (`--mode switch` or `dry-activate`).
+
+## What gets sent where
+
+- Each host downloads what its own `substituters` have, unless the scan shows
+  that sending it from here is faster.
+- Results already in the local store are sent to a builder when that is estimated
+  to be faster than building them there.
+- Results go straight from one host to another if the scan found a direct link,
+  otherwise through this machine. For that the source host is lent the target's
+  ssh key through a forwarded agent: the key itself stays here, and OpenSSH limits
+  it to that one hop and two minutes.
 
 ## Which hosts can build
 

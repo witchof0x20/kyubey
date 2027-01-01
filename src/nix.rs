@@ -2,7 +2,7 @@
 use crate::{
     exec::{Remote, run},
     run::shell_quote,
-    types::StorePath,
+    types::{CacheUrl, StorePath},
 };
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -162,15 +162,6 @@ pub fn closure(drv: &StorePath) -> Result<Vec<StorePath>> {
         .collect()
 }
 
-pub fn substituters() -> Result<Vec<String>> {
-    let text = run(nix().args(["config", "show"]), b"")?;
-    let line = text
-        .lines()
-        .find_map(|l| l.strip_prefix("substituters = "))
-        .context("nix reports no substituters setting")?;
-    Ok(line.split_ascii_whitespace().map(String::from).collect())
-}
-
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PathInfo {
@@ -183,6 +174,11 @@ pub struct PathInfo {
     pub nar_hash: String,
     #[serde(default)]
     pub download_size: u64,
+    #[serde(default)]
+    pub references: Vec<StorePath>,
+    /// Where a cache keeps the file, relative to the cache.
+    #[serde(default)]
+    pub url: String,
 }
 
 fn yes() -> bool {
@@ -205,17 +201,41 @@ impl AsRef<str> for StorePath {
 /// Nix asks a cache about one path at a time, so split large questions.
 const CACHE_QUERIES: usize = 16;
 
-/// Like `path_infos` for a binary cache, but in parallel.
+/// What a binary cache has, asked from `asker`, since a host may use caches
+/// that only it can reach. In parallel, within ssh's default session limit.
 pub fn cache_infos(
+    asker: &Remote,
     paths: &BTreeSet<StorePath>,
-    url: &str,
+    url: &CacheUrl,
 ) -> Result<BTreeMap<StorePath, PathInfo>> {
+    let local = matches!(asker, Remote::Local);
     let all: Vec<_> = paths.iter().collect();
-    let size = all.len().div_ceil(CACHE_QUERIES).max(8);
+    let size = all
+        .len()
+        .div_ceil(if local { CACHE_QUERIES } else { 6 })
+        .max(8);
     std::thread::scope(|s| {
         let jobs: Vec<_> = all
             .chunks(size)
-            .map(|c| s.spawn(move || path_infos(c.iter().copied(), Some(url))))
+            .map(|c| {
+                s.spawn(move || {
+                    let input = join(c);
+                    let text = match asker {
+                        Remote::Local => run(
+                            nix().args(["path-info", "--json", "--stdin", "--store", url.as_str()]),
+                            input.as_bytes(),
+                        )?,
+                        r => r.pipe(
+                            &format!(
+                                "{REMOTE_NIX} path-info --json --stdin --store {}",
+                                shell_quote(url.as_str())
+                            ),
+                            input.as_bytes(),
+                        )?,
+                    };
+                    parse_infos(&text)
+                })
+            })
             .collect();
         let mut found = BTreeMap::new();
         for j in jobs {
@@ -225,23 +245,39 @@ pub fn cache_infos(
     })
 }
 
-/// Valid paths only. `store` is a cache URL, or `None` for the local store.
+/// Everything `paths` need at run time, themselves included. Skips paths that
+/// are not in the local store.
+pub fn local_closure<'a>(
+    paths: impl IntoIterator<Item = &'a StorePath>,
+) -> Result<BTreeMap<StorePath, PathInfo>> {
+    let here = path_infos(paths)?;
+    if here.is_empty() {
+        return Ok(here);
+    }
+    let input = join(here.keys());
+    parse_infos(&run(
+        nix().args(["path-info", "--json", "--recursive", "--stdin"]),
+        input.as_bytes(),
+    )?)
+}
+
+/// Those of `paths` that are in the local store.
 pub fn path_infos<'a>(
     paths: impl IntoIterator<Item = &'a StorePath>,
-    store: Option<&str>,
 ) -> Result<BTreeMap<StorePath, PathInfo>> {
     let input = join(paths);
     if input.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let mut c = nix();
-    c.args(["path-info", "--json", "--stdin"]);
-    if let Some(s) = store {
-        c.args(["--store", s]);
-    }
-    let text = run(&mut c, input.as_bytes())?;
+    parse_infos(&run(
+        nix().args(["path-info", "--json", "--stdin"]),
+        input.as_bytes(),
+    )?)
+}
+
+fn parse_infos(text: &str) -> Result<BTreeMap<StorePath, PathInfo>> {
     // Lix and older Nix print a list; newer CppNix prints a map keyed by path.
-    let list: Vec<PathInfo> = match serde_json::from_str(&text).context("parsing path-info")? {
+    let list: Vec<PathInfo> = match serde_json::from_str(text).context("parsing path-info")? {
         v @ Value::Array(_) => serde_json::from_value(v)?,
         Value::Object(m) => m
             .into_iter()

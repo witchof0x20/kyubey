@@ -126,3 +126,18 @@ fn past_builds_correct_the_estimate() {
     assert_eq!(plans[0].candidate.builder.as_str(), "ok");
     assert_eq!(plans[1].build_secs, 3.0 * plans[0].build_secs);
 }
+
+#[test]
+fn close_calls_only_matter_for_long_builds() {
+    let quick = Work {
+        heavy_core_secs: 100.0,
+        heavy: 1,
+        trivial: 0,
+    };
+    let both = ["a", "b"].map(|n| Candidate {
+        work: quick.clone(),
+        ..cand(n)
+    });
+    let plans = rank(both.into(), &Config::default());
+    assert!(matches!(decide(&plans, &Config::default()), Decision::Run));
+}

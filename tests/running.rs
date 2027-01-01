@@ -1,7 +1,11 @@
 use kyubey::{
     cores::split,
+    direct::{Hop, config, hop_args},
+    exec::Endpoint,
     history::History,
+    hosts::Kind,
     machines::{Machine, Req, choose, configured, parse_list},
+    reuse::{Node, cache_wins, pick},
     run::{Mode, activation, build_args, shell_quote},
     types::{HostName, StorePath},
 };
@@ -116,7 +120,7 @@ fn activation_commands() {
         "/nix/store/00000000000000000000000000000000-nixos-system-x".to_string(),
     )
     .unwrap();
-    let a = activation(&out, Mode::Boot, false);
+    let a = activation(&out, Kind::Nixos, Mode::Boot, false).unwrap();
     assert_eq!(
         a,
         [
@@ -128,7 +132,11 @@ fn activation_commands() {
             "--sudo"
         ]
     );
-    assert!(!activation(&out, Mode::Switch, true).contains(&"--sudo".to_string()));
+    assert!(
+        !activation(&out, Kind::Nixos, Mode::Switch, true)
+            .unwrap()
+            .contains(&"--sudo".to_string())
+    );
 }
 
 #[test]
@@ -182,4 +190,111 @@ fn builders_are_what_nix_says_they_are() {
         "a host listing itself does not count"
     );
     assert!(birch.systems.contains("i686-linux"));
+}
+
+#[test]
+fn mac_activation() {
+    let out = StorePath::try_from(
+        "/nix/store/00000000000000000000000000000000-darwin-system".to_string(),
+    )
+    .unwrap();
+    let a = activation(&out, Kind::Darwin, Mode::Switch, false).unwrap();
+    assert_eq!(a[0], "sudo");
+    assert!(
+        a.iter()
+            .any(|w| w.contains("nix-env -p /nix/var/nix/profiles/system --set"))
+    );
+    assert_eq!(a.last().unwrap(), out.as_str());
+    let check = activation(&out, Kind::Darwin, Mode::DryActivate, true).unwrap();
+    assert!(
+        check[0] != "sudo" && !check.iter().any(|w| w.contains("nix-env")),
+        "must change nothing"
+    );
+    assert!(activation(&out, Kind::Darwin, Mode::Boot, false).is_err());
+}
+
+fn node(build_secs: f64, inputs: &[usize], upload: Option<&[usize]>) -> Node {
+    Node {
+        build_secs,
+        inputs: inputs.to_vec(),
+        upload: upload.map(<[usize]>::to_vec),
+    }
+}
+
+#[test]
+fn reuse_only_when_faster() {
+    // 0 (not here) needs 1 and 2, which are; 1 is slow to build, 2 is slow to send.
+    let nodes = [
+        node(5.0, &[1, 2], None),
+        node(100.0, &[], Some(&[0])),
+        node(1.0, &[], Some(&[1])),
+    ];
+    let p = pick(&nodes, &[0], &[10.0, 50.0]);
+    assert_eq!((p.build, p.reuse), (vec![0, 2], vec![1]));
+}
+
+#[test]
+fn reusing_a_result_saves_its_whole_subtree() {
+    // 1 is quick by itself, but would drag in 2.
+    let nodes = [
+        node(5.0, &[1], None),
+        node(1.0, &[2], Some(&[0])),
+        node(100.0, &[], None),
+    ];
+    let p = pick(&nodes, &[0], &[10.0]);
+    assert_eq!((p.build, p.reuse), (vec![0], vec![1]));
+}
+
+#[test]
+fn shared_uploads_are_paid_for_once() {
+    let nodes = [
+        node(5.0, &[1, 2], None),
+        node(20.0, &[], Some(&[0])),
+        node(4.0, &[], Some(&[0, 1])),
+    ];
+    let p = pick(&nodes, &[0], &[10.0, 1.0]);
+    assert_eq!(p.reuse, [1, 2]);
+}
+
+#[test]
+fn cache_or_laptop() {
+    assert!(cache_wins(Some(2e6), Some(50e6)), "ordinary internet");
+    assert!(
+        !cache_wins(Some(100e6), Some(5e6)),
+        "same LAN, slow internet"
+    );
+    assert!(
+        cache_wins(None, Some(1e6)) && cache_wins(Some(1e9), None),
+        "unmeasured: as Nix does"
+    );
+}
+
+#[test]
+fn borrowed_keys_are_limited_to_one_hop() {
+    let to = Endpoint {
+        address: "maple.lan".to_string().try_into().unwrap(),
+        port: 2222,
+        user: "root".to_string().try_into().unwrap(),
+        jumped: false,
+    };
+    let from = Endpoint {
+        address: "birch.lan".to_string().try_into().unwrap(),
+        port: 22,
+        ..to.clone()
+    };
+    let hop = Hop { from, to };
+    assert_eq!(
+        hop_args(&hop),
+        ["-h", "birch.lan", "-h", "birch.lan>root@[maple.lan]:2222"]
+    );
+    let c = config(&hop.to);
+    for needed in [
+        "HostName maple.lan",
+        "Port 2222",
+        "User root",
+        "StrictHostKeyChecking yes",
+        "ForwardAgent no",
+    ] {
+        assert!(c.contains(needed), "{needed}");
+    }
 }

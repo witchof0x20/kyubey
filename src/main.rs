@@ -4,17 +4,18 @@ use kyubey::{
     config::Config,
     cores,
     exec::{Remote, Session, endpoint},
-    gather::{self, Closure, Graph, Need},
+    gather::{self, Closure, Graph, Need, Speed},
     hosts::{self, Cores, HostsFile, Kind},
     machines::{self, Configured, Machine, Req},
     nix::{self, Flake, Target},
     plan::{self, Candidate, Decision, Plan},
     probe::{self, Probe},
-    run::{self, Mode},
+    reuse::cache_wins,
+    run::{self, Delivery, Mode},
     state::{self, Network, Store},
     topology::{self, Link, Scan},
     trust::{TrustDb, parse_selection},
-    types::HostName,
+    types::{CacheUrl, HostName},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -391,6 +392,13 @@ fn print_scan(s: &Scan) {
             speed(r.down_bps)
         );
     }
+    println!("\nDownloading from the public cache:");
+    if s.cache_bps.is_empty() {
+        println!("  not measured; scan again");
+    }
+    for (n, bps) in &s.cache_bps {
+        println!("  {n:<18} {:>9}", speed(Some(*bps)));
+    }
     println!("\nBetween hosts:");
     for (from, row) in &s.links {
         let of = |l: Link| {
@@ -511,6 +519,8 @@ struct Detail {
     need: Need,
     limit: Option<u32>,
     helpers: Vec<(HostName, Machine)>,
+    /// Its caches are quicker than our uplink.
+    use_cache: bool,
 }
 
 /// Everything known after planning, and the connections to act on it.
@@ -526,7 +536,7 @@ struct Prepared {
     plans: Vec<Plan>,
     details: BTreeMap<HostName, Detail>,
     remotes: BTreeMap<HostName, Remote>,
-    links: BTreeMap<HostName, BTreeMap<HostName, Link>>,
+    scan: Option<Scan>,
     ruled_out: Vec<(HostName, String)>,
     untrusted: Vec<HostName>,
     /// Untrusted builders that could do something the others cannot.
@@ -682,8 +692,12 @@ fn prepare(
         ok
     };
     let remotes: Vec<&Remote> = ready.iter().map(|(_, r, _)| r).collect();
+    let with_caches: Vec<(&Remote, &[CacheUrl])> = ready
+        .iter()
+        .map(|(_, r, p)| (r, p.caches.as_slice()))
+        .collect();
     let (graph, transfers) = std::thread::scope(|s| {
-        let graph = s.spawn(|| Graph::load(&target, &remotes, able));
+        let graph = s.spawn(|| Graph::load(&target, &with_caches, able));
         let transfers = Closure::load(&target.drv_path).map(|closure| {
             let needs = std::thread::scope(|t| {
                 let jobs: Vec<_> = remotes
@@ -700,24 +714,42 @@ fn prepare(
     });
     let graph = graph?;
     let (closure, transfers) = transfers?;
-    let needs = transfers
-        .into_iter()
-        .zip(&ready)
-        .enumerate()
-        .map(|(i, (need, (_, _, p)))| {
-            let mut need = need?;
-            need.add_builds(i, p, &graph)?;
-            anyhow::Ok(need)
-        });
+    let history = store.history()?;
+    let speeds: Vec<Speed> = ready
+        .iter()
+        .map(|(n, _, p)| Speed {
+            up_bps: scan.as_ref().and_then(|s| s.reached.get(n)?.up_bps),
+            cache_bps: scan.as_ref().and_then(|s| s.cache_bps.get(n).copied()),
+            cores: cores::expected(cores::limit(hosts.hosts.get(n), p), p),
+            correction: history.correction(n),
+        })
+        .collect();
+    let needs: Vec<Result<Need>> = std::thread::scope(|s| {
+        let jobs: Vec<_> = transfers
+            .into_iter()
+            .enumerate()
+            .map(|(i, need)| {
+                let (graph, (_, r, p), speed) = (&graph, &ready[i], &speeds[i]);
+                s.spawn(move || {
+                    let mut need = need?;
+                    need.add_builds(i, r, p, graph, speed)?;
+                    Ok(need)
+                })
+            })
+            .collect();
+        jobs.into_iter()
+            .map(|j| j.join().expect("planning panicked"))
+            .collect()
+    });
 
     let mut candidates = Vec::new();
     let mut details = BTreeMap::new();
-    let history = store.history()?;
     // Evaluating elsewhere can give a system that differs in its revision
     // metadata, which deploy-rs would then build again.
     let deployed = matches!(what, What::Switch { .. })
         && nix::deploy_nodes(&flake_ref)?.contains(destination.as_str());
-    for (((n, _, p), entries), need) in ready.iter().zip(&entries).zip(needs) {
+    for ((((n, _, p), entries), need), speed) in ready.iter().zip(&entries).zip(needs).zip(&speeds)
+    {
         let need = match need {
             Ok(x) => x,
             Err(e) => {
@@ -739,20 +771,21 @@ fn prepare(
             local: is_local,
             remote_eval: false,
             on_battery: p.on_battery,
-            upload_bytes: if is_local { 0 } else { need.drv_upload },
-            upload_bps: scan
-                .as_ref()
-                .and_then(|s| s.reached.get(n))
-                .and_then(|r| r.up_bps),
+            upload_bytes: if is_local {
+                0
+            } else {
+                need.drv_upload + need.reuse_bytes
+            },
+            upload_bps: speed.up_bps,
             eval_secs: 0.0, // already evaluated here
-            cores: cores::expected(limit, p),
+            cores: speed.cores,
             work: need.work.clone(),
-            correction: history.correction(n),
+            correction: speed.correction,
         };
         if !is_local && !deployed {
             candidates.push(Candidate {
                 remote_eval: true,
-                upload_bytes: need.source_upload,
+                upload_bytes: need.source_upload + need.reuse_bytes,
                 eval_secs,
                 ..base.clone()
             });
@@ -764,15 +797,28 @@ fn prepare(
                 need,
                 limit,
                 helpers,
+                use_cache: cache_wins(speed.up_bps, speed.cache_bps),
             },
         );
+    }
+
+    // Building here still means sending the result to the machine being
+    // switched. What it would take ready-made from us is a fair estimate.
+    if let Some(Detail { need, .. }) = details.get(&destination)
+        && destination != local
+    {
+        let to = ready.iter().zip(&speeds).find(|(r, _)| r.0 == destination);
+        for c in candidates.iter_mut().filter(|c| c.local) {
+            c.upload_bytes = need.reuse_bytes;
+            c.upload_bps = to.and_then(|(_, s)| s.up_bps);
+        }
     }
 
     let remotes = ready.into_iter().map(|(n, r, _)| (n, r)).collect();
     let untrusted = offer.into_keys().filter(|n| !trusts(n)).collect();
     Ok(Prepared {
         plans: plan::rank(candidates, cfg),
-        links: scan.map(|s| s.links).unwrap_or_default(),
+        scan,
         session,
         local,
         destination,
@@ -800,6 +846,7 @@ impl Prepared {
                 need,
                 limit,
                 helpers,
+                ..
             } = &self.details[&c.builder];
             let how = match (c.local, c.remote_eval) {
                 (true, _) => "",
@@ -827,7 +874,13 @@ impl Prepared {
                 let reqs: Vec<_> = need.beyond.iter().map(|r| r.to_string()).collect();
                 println!("     helper  {} for {}", names.join(", "), reqs.join("; "));
             }
-            if !c.local {
+            if !need.reuse.is_empty() {
+                println!(
+                    "     reuse   {} finished results from here",
+                    need.reuse.len()
+                );
+            }
+            if !c.local || c.upload_bytes > 0 {
                 println!(
                     "     upload  {} ({})",
                     bytes(c.upload_bytes),
@@ -853,15 +906,10 @@ impl Prepared {
                 let (local, to) = (&self.local, &self.destination);
                 if c.local || to == local {
                     println!("     result  {} -> {to}", c.builder);
+                } else if self.direct(&c.builder) {
+                    println!("     result  {} -> {to}, directly", c.builder);
                 } else {
-                    let direct =
-                        self.links.get(&c.builder).and_then(|l| l.get(to)) == Some(&Link::Direct);
-                    let note = if direct {
-                        " (a direct copy is possible but not supported yet)"
-                    } else {
-                        ""
-                    };
-                    println!("     result  {} -> {local} -> {to}{note}", c.builder);
+                    println!("     result  {} -> {local} -> {to}", c.builder);
                 }
             }
             println!();
@@ -875,6 +923,31 @@ impl Prepared {
         }
         for (h, what) in &self.could_help {
             println!("{h} could build the {what} parts; allow it with `kyubey trust`");
+        }
+    }
+
+    fn direct(&self, from: &HostName) -> bool {
+        let row = self.scan.as_ref().and_then(|s| s.links.get(from));
+        row.and_then(|l| l.get(&self.destination)) == Some(&Link::Direct)
+    }
+
+    /// How to get the result from `plan`'s builder to where it belongs.
+    fn delivery(&self, plan: &Plan) -> Delivery<'_> {
+        let c = &plan.candidate;
+        let scan = self.scan.as_ref();
+        let reach = |h| scan.and_then(|s| s.reached.get(h));
+        let link = if self.destination == self.local {
+            reach(&c.builder).and_then(|r| r.down_bps)
+        } else if c.local {
+            reach(&self.destination).and_then(|r| r.up_bps)
+        } else {
+            None
+        };
+        let cache = scan.and_then(|s| s.cache_bps.get(&self.destination).copied());
+        Delivery {
+            compress: slow(link),
+            use_cache: cache_wins(link, cache),
+            direct: self.direct(&c.builder).then(|| self.session.dir()),
         }
     }
 
@@ -944,6 +1017,7 @@ impl Prepared {
                 compress,
             )?;
         }
+        run::send_results(remote, &detail.need.reuse, compress, detail.use_cache)?;
         let limit = detail
             .limit
             .map(|l| cores::split(l, detail.need.work.heavy));
@@ -990,7 +1064,7 @@ fn build(
     let plan = p.pick(cfg, &opts)?;
     let (from, target) = p.build(plan, store)?;
     let outs: Vec<_> = target.outputs.values().collect();
-    run::deliver(from, &Remote::Local, &outs, slow(plan.candidate.upload_bps))?;
+    run::deliver(from, &Remote::Local, &outs, &p.delivery(plan))?;
     if !no_link {
         let mut args: Vec<String> = [
             "nix",
@@ -1017,14 +1091,6 @@ fn switch(
     what: What,
     mode: Mode,
 ) -> Result<()> {
-    if let What::Switch { host: Some(h), .. } = &what
-        && hosts
-            .hosts
-            .get(&h.0)
-            .is_some_and(|h| h.kind == Kind::Darwin)
-    {
-        bail!("switching a Mac is not supported yet");
-    }
     let on = opts.on.as_ref().map(|h| h.0.clone());
     let p = prepare(hosts, store, cfg, on, &what)?;
     // Find out now, not after a long build, whether the target is there.
@@ -1040,13 +1106,20 @@ fn switch(
             .with_context(|| format!("connecting to {}", p.destination))?
     };
     let as_root = run::is_root(&to)?;
+    let kind = hosts
+        .hosts
+        .get(&p.destination)
+        .map(|h| h.kind)
+        .unwrap_or_default();
+    // Reject an unsupported mode before building anything.
+    run::activation(&p.target.drv_path, kind, mode, as_root)?;
     let deployed = nix::deploy_nodes(&p.flake_ref)?.contains(p.destination.as_str());
 
     let plan = p.pick(cfg, &opts)?;
     let compress = slow(plan.candidate.upload_bps);
     let (from, target) = p.build(plan, store)?;
     let outs: Vec<_> = target.outputs.values().collect();
-    run::deliver(from, &to, &outs, compress)?;
+    run::deliver(from, &to, &outs, &p.delivery(plan))?;
     let system = target
         .outputs
         .get("out")
@@ -1057,7 +1130,7 @@ fn switch(
         run::send_derivation(&to, &target.drv_path, &p.closure, &p.flake, compress)?;
         Remote::Local.interactive(&run::deploy(&p.flake_ref, p.destination.as_str(), mode))
     } else {
-        to.interactive(&run::activation(system, mode, as_root))
+        to.interactive(&run::activation(system, kind, mode, as_root)?)
     }
 }
 

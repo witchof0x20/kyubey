@@ -1,12 +1,14 @@
 //! Carrying out a plan: send, build, collect, activate.
 use crate::{
+    direct,
     exec::{Remote, run},
     gather::Closure,
+    hosts::Kind,
     nix::{self, Flake},
     types::{SshDest, StorePath},
 };
 use anyhow::{Context, Result, bail};
-use std::{collections::BTreeMap, process::Command};
+use std::{collections::BTreeMap, path::Path, process::Command};
 
 #[derive(Clone, Copy, Debug, PartialEq, clap::ValueEnum)]
 pub enum Mode {
@@ -73,13 +75,42 @@ pub fn build_args<'a>(
 }
 
 /// Runs on the machine being switched, where the system already is.
-pub fn activation(system: &StorePath, mode: Mode, as_root: bool) -> Vec<String> {
-    let mut a = strings(&["nixos-rebuild", mode.nixos(), "--no-reexec", "--store-path"]);
-    a.push(system.as_str().into());
+pub fn activation(
+    system: &StorePath,
+    kind: Kind,
+    mode: Mode,
+    as_root: bool,
+) -> Result<Vec<String>> {
+    let mut a = match (kind, mode) {
+        (Kind::Builder, _) => bail!("a builder is not switched"),
+        (Kind::Nixos, _) => {
+            let mut a = strings(&["nixos-rebuild", mode.nixos(), "--no-reexec", "--store-path"]);
+            a.push(system.as_str().into());
+            if !as_root {
+                a.push("--sudo".into());
+            }
+            return Ok(a);
+        }
+        // What `darwin-rebuild switch` and `darwin-rebuild check` do once built.
+        (Kind::Darwin, Mode::Switch) => strings(&[
+            "sh",
+            "-c",
+            r#"nix-env -p /nix/var/nix/profiles/system --set "$1" && "$1/activate""#,
+        ]),
+        (Kind::Darwin, Mode::DryActivate) => {
+            strings(&["sh", "-c", r#"checkActivation=1 "$1/activate""#])
+        }
+        (Kind::Darwin, Mode::Boot | Mode::Test) => {
+            bail!("a Mac only supports --mode switch and dry-activate")
+        }
+    };
     if !as_root {
-        a.push("--sudo".into());
+        // macOS sudo resets PATH to one without Nix.
+        let path = "PATH=/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+        a.splice(0..0, strings(&["sudo", "env", path]));
     }
-    a
+    a.extend([String::from("kyubey"), system.as_str().into()]);
+    Ok(a)
 }
 
 /// deploy-rs keeps its own rollback protection, so nodes it manages use it.
@@ -109,7 +140,7 @@ fn copy_closure(args: &[&str], paths: &[&StorePath], compress: bool) -> Result<(
     visible(&mut c)
 }
 
-fn visible(c: &mut Command) -> Result<()> {
+pub fn visible(c: &mut Command) -> Result<()> {
     let status = c
         .status()
         .with_context(|| format!("starting {:?}", c.get_program()))?;
@@ -170,34 +201,78 @@ pub fn eval_remotely(
     )
 }
 
+/// Results that are here and quicker to send than to build there.
+pub fn send_results(
+    to: &Remote,
+    paths: &[StorePath],
+    compress: bool,
+    use_cache: bool,
+) -> Result<()> {
+    let Some(d) = dest(to).filter(|_| !paths.is_empty()) else {
+        return Ok(());
+    };
+    eprintln!("sending {} finished results to {d} ...", paths.len());
+    let paths: Vec<_> = paths.iter().collect();
+    copy_closure(
+        &[&["--to", d.as_str()][..], cache_flag(use_cache)].concat(),
+        &paths,
+        compress,
+    )
+}
+
+fn cache_flag(use_cache: bool) -> &'static [&'static str] {
+    if use_cache {
+        &["--use-substitutes"]
+    } else {
+        &[]
+    }
+}
+
+pub struct Delivery<'a> {
+    pub compress: bool,
+    /// Let the receiver prefer its own caches.
+    pub use_cache: bool,
+    /// Where to put a private socket; set if a direct copy is worth trying.
+    pub direct: Option<&'a Path>,
+}
+
 /// Make `outputs` valid on `to`, which may be this machine.
-pub fn deliver(from: &Remote, to: &Remote, outputs: &[&StorePath], compress: bool) -> Result<()> {
+pub fn deliver(from: &Remote, to: &Remote, outputs: &[&StorePath], how: &Delivery) -> Result<()> {
     if nix::missing(to, outputs.iter().copied())?.is_empty() {
         return Ok(());
     }
+    let flag = cache_flag(how.use_cache);
     match (dest(from), dest(to)) {
         (None, None) => bail!("the build did not produce its outputs"),
         (Some(f), None) => {
             eprintln!("fetching the result from {f} ...");
             copy_closure(
-                &["--use-substitutes", "--from", f.as_str()],
+                &[flag, &["--from", f.as_str()]].concat(),
                 outputs,
-                compress,
+                how.compress,
             )
         }
         (None, Some(t)) => {
             eprintln!("sending the result to {t} ...");
             copy_closure(
-                &["--use-substitutes", "--to", t.as_str()],
+                &[flag, &["--to", t.as_str()]].concat(),
                 outputs,
-                compress,
+                how.compress,
             )
         }
         (Some(f), Some(t)) => {
+            if let Some(dir) = how.direct {
+                eprintln!("copying the result from {f} straight to {t} ...");
+                match direct::copy(dir, f, t, outputs, how.use_cache) {
+                    Ok(()) => return Ok(()),
+                    Err(e) => eprintln!("that did not work: {e:#}"),
+                }
+            }
             // Streams through here without being stored here.
             eprintln!("relaying the result from {f} to {t} ...");
             let mut c = nix::nix();
-            c.args(["copy", "--no-check-sigs", "--substitute-on-destination"])
+            c.args(["copy", "--no-check-sigs"])
+                .args(how.use_cache.then_some("--substitute-on-destination"))
                 .args([
                     "--from",
                     &format!("ssh://{f}"),

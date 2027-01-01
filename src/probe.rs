@@ -1,4 +1,5 @@
 //! A read-only snapshot of one machine.
+use crate::types::CacheUrl;
 use anyhow::{Context, Result, bail};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -35,6 +36,7 @@ echo "trusted=$({ nix --extra-experimental-features nix-command store ping 2>&1;
 b=$({ n config show || n show-config; } | sed -nE 's/^builders = ?//p')
 case "$b" in @*) b=$(sed 's/#.*//' "${b#@}" 2>/dev/null | tr '\n' ';') ;; esac
 echo "builders=$b"
+echo "substituters=$({ n config show || n show-config; } | sed -nE 's/^substituters = ?//p')"
 echo end=1
 "#;
 
@@ -54,6 +56,8 @@ pub struct Probe {
     pub trusted_user: bool,
     /// Builders from that host's own Nix configuration.
     pub builders: String,
+    /// Binary caches in that host's own Nix configuration.
+    pub caches: Vec<CacheUrl>,
 }
 
 impl Probe {
@@ -92,6 +96,10 @@ impl Probe {
             features: words(take("nix.system-features")?),
             trusted_user: flag("trusted", take("trusted")?)?,
             builders: take("builders")?.into(),
+            caches: take("substituters")?
+                .split_ascii_whitespace()
+                .filter_map(|u| CacheUrl::try_from(u.trim_end_matches('/').to_string()).ok())
+                .collect(),
         };
         if let Some(k) = body.keys().next() {
             bail!("unexpected probe field {k:?}");
