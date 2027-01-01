@@ -59,20 +59,23 @@ pub fn config(to: &Endpoint) -> String {
     )
 }
 
-struct Agent {
+/// An ssh-agent of our own.
+pub struct Agent {
     child: Child,
-    socket: PathBuf,
+    pub socket: PathBuf,
 }
 
 impl Agent {
-    fn start(dir: &Path) -> Result<Self> {
+    pub fn start(dir: &Path) -> Result<Self> {
         let socket = dir.join("agent");
         let _ = std::fs::remove_file(&socket);
+        // The agent ends with the command it runs, and `cat` ends when our end of
+        // the pipe closes, so it cannot outlive us however we go.
         let child = Command::new("ssh-agent")
-            .arg("-D")
             .arg("-a")
             .arg(&socket)
-            .stdin(Stdio::null())
+            .arg("cat")
+            .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -90,7 +93,7 @@ impl Agent {
 
 impl Drop for Agent {
     fn drop(&mut self) {
-        let _ = self.child.kill();
+        drop(self.child.stdin.take());
         let _ = self.child.wait();
         let _ = std::fs::remove_file(&self.socket);
     }

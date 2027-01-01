@@ -158,3 +158,32 @@ fn a_broken_pipeline_ends() {
     assert!(pipeline(&mut sh("exec yes"), &mut sh("exit 1")).is_err());
     assert!(start.elapsed() < Duration::from_secs(5));
 }
+
+#[test]
+fn leftovers_of_killed_sessions_are_cleared() {
+    let dir = tempfile::tempdir().unwrap();
+    // Above the largest possible process id.
+    let (dead, odd) = (
+        dir.path().join("kyubey-4194999"),
+        dir.path().join("kyubey-4194998"),
+    );
+    let alive = dir.path().join(format!("kyubey-{}", std::process::id()));
+    for d in [&dead, &odd, &alive] {
+        std::fs::create_dir(d).unwrap();
+        drop(std::os::unix::net::UnixListener::bind(d.join("s")).unwrap());
+    }
+    std::fs::write(odd.join("notes"), "not ours").unwrap();
+    kyubey::exec::remove_stale(dir.path());
+    assert!(!dead.exists());
+    assert!(odd.join("notes").exists() && alive.join("s").exists());
+}
+
+#[test]
+fn the_key_agent_ends_with_us() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = kyubey::direct::Agent::start(dir.path()).unwrap();
+    let socket = agent.socket.clone();
+    assert!(std::os::unix::net::UnixStream::connect(&socket).is_ok());
+    drop(agent);
+    assert!(std::os::unix::net::UnixStream::connect(&socket).is_err());
+}

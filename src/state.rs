@@ -1,8 +1,12 @@
 //! Files kyubey writes, under the XDG data dir. Private to the user.
-use crate::{history::History, hydra::Answers, runlog::RunLog, topology::Topology, trust::TrustDb};
+use crate::{
+    history::History, hydra::Answers, inputs::Inputs, runlog::RunLog, topology::Topology,
+    trust::TrustDb, types::HostName,
+};
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use std::{
+    collections::BTreeMap,
     io::{ErrorKind, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
@@ -25,6 +29,10 @@ fn xdg(var: &str, fallback: &str) -> Result<PathBuf> {
 
 pub fn config_path() -> Result<PathBuf> {
     Ok(xdg("XDG_CONFIG_HOME", ".config")?.join("config.toml"))
+}
+
+pub fn switched_key(project: &str, host: &HostName) -> String {
+    format!("{project} {host}")
 }
 
 pub struct Store {
@@ -104,6 +112,19 @@ impl Store {
     }
     pub fn save_history(&self, h: &History) -> Result<()> {
         self.write("build-times.json", &serde_json::to_string(h)?)
+    }
+
+    /// The inputs of the last system activated per project and host.
+    pub fn switched(&self) -> Result<BTreeMap<String, Inputs>> {
+        match self.read("switched.json")? {
+            Some(t) => serde_json::from_str(&t).context("in switched.json"),
+            None => Ok(BTreeMap::new()),
+        }
+    }
+    pub fn save_switched(&self, project: &str, host: &HostName, inputs: &Inputs) -> Result<()> {
+        let mut all = self.switched()?;
+        all.insert(switched_key(project, host), inputs.clone());
+        self.write("switched.json", &serde_json::to_string(&all)?)
     }
 
     pub fn log_run(&self, run: &RunLog) -> Result<()> {

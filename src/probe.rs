@@ -37,6 +37,7 @@ b=$({ n config show || n show-config; } | sed -nE 's/^builders = ?//p')
 case "$b" in @*) b=$(sed 's/#.*//' "${b#@}" 2>/dev/null | tr '\n' ';') ;; esac
 echo "builders=$b"
 echo "substituters=$({ n config show || n show-config; } | sed -nE 's/^substituters = ?//p')"
+echo "builds=$({ ps -A -o user:32= 2>/dev/null || ps -A -o user=; } | tr -d ' ' | grep -E '^_?nixbld' | sort -u | wc -l | tr -d ' ')"
 echo end=1
 "#;
 
@@ -56,6 +57,8 @@ pub struct Probe {
     pub trusted_user: bool,
     /// Builders from that host's own Nix configuration.
     pub builders: String,
+    /// Derivations being built there right now, by anyone.
+    pub builds: u32,
     /// Binary caches in that host's own Nix configuration.
     pub caches: Vec<CacheUrl>,
 }
@@ -96,6 +99,7 @@ impl Probe {
             features: words(take("nix.system-features")?),
             trusted_user: flag("trusted", take("trusted")?)?,
             builders: take("builders")?.into(),
+            builds: num("builds", take("builds")?)?,
             caches: take("substituters")?
                 .split_ascii_whitespace()
                 .filter_map(|u| CacheUrl::try_from(u.trim_end_matches('/').to_string()).ok())

@@ -1,11 +1,12 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Error, Result, bail};
 use clap::{Parser, Subcommand};
 use kyubey::{
     config::Config,
     cores,
-    exec::{Remote, Session, endpoint},
+    exec::{Remote, Session, endpoint, run as command_output},
     gather::{self, Closure, Graph, Helper, Need, Past, Speed},
     hosts::{self, Cores, HostsFile, Kind},
+    inputs,
     link::{self, Dropped, Failure, Lost, Patience},
     machines::{self, Configured, Machine, Req},
     nix::{self, Flake, Target},
@@ -91,10 +92,12 @@ enum Cmd {
         #[command(flatten)]
         opts: RunOpts,
     },
-    /// Build a system on the best host, then activate it where it belongs.
+    /// Build systems on the best hosts, then activate them where they belong.
     Switch {
-        /// This machine by default.
-        host: Option<HostArg>,
+        /// This machine by default. With several, all are built before any is
+        /// activated, and this machine comes last.
+        #[arg(value_name = "HOST")]
+        targets: Vec<HostArg>,
         #[arg(long, default_value = ".")]
         flake: String,
         #[arg(long, value_enum, default_value = "switch")]
@@ -125,6 +128,12 @@ enum What {
     },
     /// A system configuration; this machine's by default.
     Switch {
+        host: Option<HostArg>,
+        #[arg(long, default_value = ".")]
+        flake: String,
+    },
+    /// What updating flake inputs would cost. Leaves flake.lock alone.
+    Update {
         host: Option<HostArg>,
         #[arg(long, default_value = ".")]
         flake: String,
@@ -213,6 +222,10 @@ fn main() -> Result<()> {
             print_trust(&url, &db);
             Ok(())
         }
+        Cmd::Plan {
+            on: None,
+            what: What::Update { host, flake },
+        } => plan_update(&load_hosts()?, &store, host.map(|h| h.0), &flake),
         Cmd::Plan { on, what } => {
             let session = Session::new()?;
             let p = prepare(
@@ -222,7 +235,11 @@ fn main() -> Result<()> {
                 &cfg,
                 on.map(|h| h.0),
                 &what,
+                None,
             )?;
+            if let What::Switch { .. } = what {
+                show_changes(&store, &p.flake, &p.destination)?;
+            }
             p.show();
             match plan::decide(&p.plans, &cfg) {
                 Decision::Run => println!(
@@ -247,21 +264,11 @@ kyubey would ask first: {}.",
             build(&hosts, &store, &cfg, opts, installable, no_link)
         }
         Cmd::Switch {
-            host,
+            targets: which,
             flake,
             mode,
             opts,
-        } => {
-            let hosts = load_hosts()?;
-            switch(
-                &hosts,
-                &store,
-                &cfg,
-                opts,
-                What::Switch { host, flake },
-                mode,
-            )
-        }
+        } => switch(&load_hosts()?, &store, &cfg, opts, which, flake, mode),
         Cmd::Config => {
             print!("{}", toml::to_string(&cfg)?);
             Ok(())
@@ -583,6 +590,7 @@ struct Detail {
     use_cache: bool,
     idle: f64,
     slowness: f64,
+    builds: u32,
 }
 
 /// Everything known after planning, and the connections to act on it.
@@ -617,6 +625,7 @@ fn prepare<'a>(
     cfg: &Config,
     on: Option<HostName>,
     what: &What,
+    evaluated: Option<&(Target, f64)>,
 ) -> Result<Prepared<'a>> {
     let local = session.local_name().clone();
     let (flake_ref, installable, destination) = match what {
@@ -630,23 +639,21 @@ fn prepare<'a>(
         }
         What::Switch { host, flake } => {
             let host = host.as_ref().map_or_else(|| local.clone(), |h| h.0.clone());
-            let set = match hosts.hosts.get(&host).map(|h| h.kind).unwrap_or_default() {
-                Kind::Nixos => "nixosConfigurations",
-                Kind::Darwin => "darwinConfigurations",
-                Kind::Builder => bail!("{host} is only a builder, not a switch target"),
-            };
-            let attr = format!("{flake}#{set}.\"{host}\".config.system.build.toplevel");
-            (flake.clone(), attr, host)
+            (flake.clone(), system_attr(hosts, &host, flake)?, host)
         }
+        What::Update { .. } => bail!("`plan update` does not take --on"),
     };
     let flake = nix::flake(&flake_ref)?;
 
-    eprintln!("evaluating {installable} ...");
+    if evaluated.is_none() {
+        eprintln!("evaluating {installable} ...");
+    }
     let (probes, evaluated) = std::thread::scope(|s| {
         let probes = s.spawn(|| probe_all(session, hosts));
-        let start = Instant::now();
-        let root =
-            nix::eval(&Remote::Local, &installable).map(|r| (r, start.elapsed().as_secs_f64()));
+        let root = match evaluated {
+            Some(done) => Ok(done.clone()),
+            None => timed_eval(&installable),
+        };
         (probes.join().expect("probe panicked"), root)
     });
     let (target, eval_secs) = evaluated?;
@@ -978,6 +985,7 @@ fn prepare<'a>(
                 use_cache: cache_wins(speed.up_bps, speed.cache_bps),
                 idle: speed.cores,
                 slowness: speed.slowness,
+                builds: p.builds,
             },
         );
     }
@@ -1050,17 +1058,70 @@ fn prepare<'a>(
     })
 }
 
-/// Whether this machine would be done sooner than other hosts are worth asking.
-/// Only goes to the network, and then only to caches, for what is missing here.
-fn quick_here(
+fn timed_eval(installable: &str) -> Result<(Target, f64)> {
+    let start = Instant::now();
+    let target = nix::eval(&Remote::Local, installable)?;
+    Ok((target, start.elapsed().as_secs_f64()))
+}
+
+/// The installable for a host's system.
+fn system_attr(hosts: &HostsFile, host: &HostName, flake: &str) -> Result<String> {
+    let set = match hosts.hosts.get(host).map(|h| h.kind).unwrap_or_default() {
+        Kind::Nixos => "nixosConfigurations",
+        Kind::Darwin => "darwinConfigurations",
+        Kind::Builder => bail!("{host} is only a builder, not a switch target"),
+    };
+    Ok(format!(
+        "{flake}#{set}.\"{host}\".config.system.build.toplevel"
+    ))
+}
+
+/// Tell what moved since the last switch, so that a big plan is no surprise.
+fn show_changes(store: &Store, flake: &Flake, host: &HostName) -> Result<()> {
+    let (since, old) = match store
+        .switched()?
+        .remove(&state::switched_key(&flake.url, host))
+    {
+        Some(old) => ("last switch", old),
+        None => match committed_inputs(&flake.url) {
+            Some(old) => ("last commit", old),
+            None => return Ok(()),
+        },
+    };
+    let changes = inputs::changes(&old, &flake.inputs);
+    if !changes.is_empty() {
+        eprintln!("inputs changed since the {since}:");
+        // Nixpkgs matters most by far.
+        let (first, rest): (Vec<_>, Vec<_>) = changes
+            .iter()
+            .partition(|(n, _)| n.contains("nixpkgs") || n.contains("nixos"));
+        for (name, what) in first.iter().chain(&rest).take(12) {
+            eprintln!("  {name:<24} {what}");
+        }
+        if changes.len() > 12 {
+            eprintln!("  and {} more", changes.len() - 12);
+        }
+    }
+    Ok(())
+}
+
+fn committed_inputs(url: &str) -> Option<inputs::Inputs> {
+    let dir = url.strip_prefix("git+file://")?.split('?').next()?;
+    let mut c = Command::new("git");
+    c.args(["-C", dir, "show", "HEAD:./flake.lock"]);
+    Some(inputs::direct(
+        &serde_json::from_str(&command_output(&mut c, b"").ok()?).ok()?,
+    ))
+}
+
+/// What one machine, this one, would do for a target.
+fn cost_here(
     store: &Store,
     local: &HostName,
-    probe: &Result<(Remote, Probe)>,
+    here: &Remote,
+    probe: &Probe,
     target: &Target,
-) -> Result<bool> {
-    let Ok((here, probe)) = probe else {
-        return Ok(false);
-    };
+) -> Result<(Need, f64)> {
     let caches = [(here, probe.caches.as_slice())];
     let graph = Graph::load(target, &caches, |_, r| r.met_by(probe))?;
     let scan = store.topology()?.find(&Network::current()).map(|f| f.scan);
@@ -1078,19 +1139,161 @@ fn quick_here(
         cores: f64::from(probe.cpus),
     };
     let mut need = Need::default();
-    if need
-        .add_builds(0, here, probe, &graph, &speed, &past)
-        .is_err()
-    {
-        return Ok(false);
-    }
+    need.add_builds(0, here, probe, &graph, &speed, &past)?;
     let fetch = need.fetch_bytes as f64 / speed.cache_bps.unwrap_or(UNKNOWN_CACHE_BPS);
     let build = need
         .work
         .chain_secs
         .max(need.work.heavy_core_secs / speed.power());
+    Ok((need, fetch + build))
+}
+
+/// Compare updating each input by itself with updating everything.
+fn plan_update(
+    hosts: &HostsFile,
+    store: &Store,
+    host: Option<HostName>,
+    flake_ref: &str,
+) -> Result<()> {
+    let session = Session::new()?;
+    let local = session.local_name().clone();
+    let host = host.unwrap_or_else(|| local.clone());
+    let dir = Path::new(flake_ref);
+    if !dir.is_dir() {
+        bail!("`plan update` needs a flake in a local directory");
+    }
+    let attr = system_attr(hosts, &host, flake_ref)?;
+    let now = nix::flake(flake_ref)?;
+    eprintln!("looking for updates ...");
+    // Work from a copy, so that editing the real one meanwhile changes nothing.
+    let before = session.dir().join("before.lock");
+    std::fs::copy(dir.join("flake.lock"), &before).context("reading flake.lock")?;
+    let lock = |name: &str| session.dir().join(format!("{name}.lock"));
+    let all = nix::updated_lock(dir, &before, None, &lock("everything"))?;
+    let changes = inputs::changes(&now.inputs, &all);
+    if changes.is_empty() {
+        println!("all inputs are up to date");
+        return Ok(());
+    }
+    let probe = Probe::parse(&Remote::Local.script(probe::SCRIPT)?)?;
+    let cost = |t: &Target| cost_here(store, &local, &Remote::Local, &probe, t);
+    eprintln!(
+        "evaluating {host} with {} updates, one at a time; this takes a while ...",
+        changes.len()
+    );
+    let current = nix::eval_with_lock(&attr, &before)?;
+    let (base, _) = cost(&current)?;
+
+    // Each evaluation takes gigabytes of memory, so only two at once.
+    let mut names: Vec<Option<&String>> = vec![None];
+    names.extend(changes.keys().map(Some));
+    let mut rows = Vec::new();
+    for pair in names.chunks(2) {
+        let done: Vec<Result<_>> = std::thread::scope(|s| {
+            let jobs: Vec<_> = pair
+                .iter()
+                .map(|name| {
+                    let (attr, current, lock, cost) = (&attr, &current, &lock, &cost);
+                    let before = &before;
+                    s.spawn(move || {
+                        let file = lock(name.map_or("everything", |_| "one")).with_extension(
+                            format!("{:?}", std::thread::current().id()).replace(['(', ')'], ""),
+                        );
+                        let file = match name {
+                            None => lock("everything"),
+                            Some(n) => {
+                                nix::updated_lock(dir, before, Some(n), &file)?;
+                                file
+                            }
+                        };
+                        let target = nix::eval_with_lock(attr, &file)?;
+                        if target.drv_path == current.drv_path {
+                            return Ok(None);
+                        }
+                        cost(&target).map(Some)
+                    })
+                })
+                .collect();
+            jobs.into_iter()
+                .map(|j| j.join().expect("evaluation panicked"))
+                .collect()
+        });
+        for (name, result) in pair.iter().copied().zip(done) {
+            let text = match &result {
+                Ok(None) => "no effect on this system".into(),
+                Ok(Some((n, _))) => format!("{} builds", n.steps.len()),
+                Err(_) => "failed".into(),
+            };
+            eprintln!("  {}: {text}", name.map_or("everything", String::as_str));
+            rows.push((name, result));
+        }
+    }
+
+    println!(
+        "\nUpdating for {host}, building here ({} builds are pending already):\n",
+        base.steps.len()
+    );
+    println!(
+        "{:<26} {:<26} {:>7} {:>10} {:>9} {:>8}",
+        "INPUT", "CHANGE", "BUILDS", "COMPILES", "DOWNLOAD", "TIME"
+    );
+    let secs = |r: &Result<Option<(Need, f64)>>| match r {
+        Ok(None) => 0.0,
+        Ok(Some((_, s))) => *s,
+        Err(_) => f64::MAX,
+    };
+    rows.sort_by(|a, b| {
+        a.0.is_none()
+            .cmp(&b.0.is_none())
+            .then(secs(&a.1).total_cmp(&secs(&b.1)))
+    });
+    for (name, result) in &rows {
+        let change = name.map_or("", |n| changes[n].as_str());
+        let name = name.map_or("everything", String::as_str);
+        match result {
+            Ok(None) => println!("{name:<26} {change:<26} no effect on this system"),
+            Ok(Some((n, secs))) => println!(
+                "{name:<26} {change:<26} {:>7} {:>10} {:>9} {:>8}",
+                n.steps.len(),
+                n.work.heavy,
+                bytes(n.fetch_bytes),
+                duration(*secs)
+            ),
+            Err(e) => println!("{name:<26} {change:<26} failed: {}", last_line(e)),
+        }
+    }
+    let quick: Vec<_> = rows
+        .iter()
+        .filter(|(_, r)| matches!(r, Ok(Some(_))) && secs(r) < QUICK_UPDATE_SECS)
+        .filter_map(|(n, _)| n.map(String::as_str))
+        .collect();
+    if !quick.is_empty() && quick.len() < changes.len() {
+        println!(
+            "\nOnly the quick ones:  nix flake update {}",
+            quick.join(" ")
+        );
+    }
+    Ok(())
+}
+
+const QUICK_UPDATE_SECS: f64 = 5.0 * 60.0;
+
+/// Whether this machine would be done sooner than other hosts are worth asking.
+/// Only goes to the network, and then only to caches, for what is missing here.
+fn quick_here(
+    store: &Store,
+    local: &HostName,
+    probe: &Result<(Remote, Probe)>,
+    target: &Target,
+) -> Result<bool> {
+    let Ok((here, probe)) = probe else {
+        return Ok(false);
+    };
+    let Ok((need, secs)) = cost_here(store, local, here, probe, target) else {
+        return Ok(false);
+    };
     let spare_battery = probe.on_battery && need.work.heavy > 0;
-    Ok(!spare_battery && fetch + build < plan::WORTH_ASKING_SECS)
+    Ok(!spare_battery && secs < plan::WORTH_ASKING_SECS)
 }
 
 /// Fill in times for `unknown` packages, converted using packages that both we
@@ -1137,6 +1340,7 @@ impl Prepared<'_> {
                 helpers,
                 idle,
                 slowness,
+                builds,
                 ..
             } = &self.details[&c.builder];
             let how = match (c.local, c.remote_eval, &c.offload) {
@@ -1165,7 +1369,12 @@ impl Prepared<'_> {
                 s if *s < 0.87 => format!(", each {:.1}x faster than here", 1.0 / s),
                 _ => String::new(),
             };
-            println!("     cores   {cores}, about {idle:.0} idle now{pace}");
+            let busy = match builds {
+                0 => String::new(),
+                1 => "; 1 build is already running there".into(),
+                n => format!("; {n} builds are already running there"),
+            };
+            println!("     cores   {cores}, about {idle:.0} idle now{pace}{busy}");
             if let Some(o) = &c.offload {
                 println!(
                     "     there   {} of them on {}, {} to move them and their results",
@@ -1181,7 +1390,7 @@ impl Prepared<'_> {
             }
             if !need.reuse.is_empty() {
                 println!(
-                    "     reuse   {} finished results from here",
+                    "     reuse   {} small or finished results from here, quicker than building them",
                     need.reuse.len()
                 );
             }
@@ -1199,8 +1408,10 @@ impl Prepared<'_> {
                 (_, false) => format!(", {} of locked inputs", bytes(need.self_fetch)),
             };
             println!(
-                "     fetch   {} from caches{inputs}",
-                bytes(need.fetch_bytes)
+                "     fetch   {} downloads {} from its caches ({}){inputs}",
+                c.builder,
+                bytes(need.fetch_bytes),
+                duration(c.fetch_secs)
             );
             if c.delivery_secs >= 1.0 {
                 println!(
@@ -1615,6 +1826,7 @@ fn build(
         cfg,
         on,
         &What::Build { installable },
+        None,
     )?;
     let plan = p.pick(cfg, &opts)?;
     let target = p.carry_out(plan, store, &opts)?;
@@ -1642,53 +1854,199 @@ fn switch(
     store: &Store,
     cfg: &Config,
     opts: RunOpts,
-    what: What,
+    which: Vec<HostArg>,
+    flake: String,
     mode: Mode,
 ) -> Result<()> {
-    let on = opts.on.as_ref().map(|h| h.0.clone());
     let session = Session::new()?;
-    let mut p = prepare(&session, hosts, store, cfg, on, &what)?;
-    // Find out now, not after a long build, whether the target is there.
-    let to = if p.destination == p.local {
-        Remote::Local
-    } else {
-        let h = hosts
-            .hosts
-            .get(&p.destination)
-            .context("that host is not in the hosts file")?;
-        p.session
-            .connect(&h.ssh)
-            .with_context(|| format!("connecting to {}", p.destination))?
-    };
-    let as_root = run::is_root(&to)?;
-    if p.destination != p.local {
-        p.remotes.insert(p.destination.clone(), RefCell::new(to));
+    let local = session.local_name().clone();
+    // This machine last: activating it may restart the network.
+    let mut names: Vec<HostName> = Vec::new();
+    for h in which.into_iter().map(|h| h.0) {
+        if !names.contains(&h) {
+            names.push(h);
+        }
     }
-    let kind = hosts
-        .hosts
-        .get(&p.destination)
-        .map(|h| h.kind)
-        .unwrap_or_default();
-    // Reject an unsupported mode before building anything.
-    run::activation(&p.target.drv_path, kind, mode, as_root)?;
-    let deployed = nix::deploy_nodes(&p.flake_ref)?.contains(p.destination.as_str());
+    if names.is_empty() {
+        names.push(local.clone());
+    }
+    names.sort_by_key(|n| *n == local);
+    let several = names.len() > 1;
 
-    let plan = p.pick(cfg, &opts)?;
-    let compress = slow(plan.candidate.upload_bps);
-    let target = p.carry_out(plan, store, &opts)?;
-    let system = target
-        .outputs
-        .get("out")
-        .context("the system has no \"out\" output")?;
-    eprintln!("activating on {} ...", p.destination);
-    if deployed {
-        // deploy-rs may copy the derivations itself; this avoids it uploading inputs.
-        p.on_host(&p.destination, 1, |to| {
-            run::send_derivation(to, &target.drv_path, &p.closure, &p.flake, compress)
-        })?;
-        Remote::Local.interactive(&run::deploy(&p.flake_ref, p.destination.as_str(), mode))
-    } else {
-        p.activate(system, &run::activation(system, kind, mode, as_root)?, mode)
+    let attrs: Vec<String> = names
+        .iter()
+        .map(|n| system_attr(hosts, n, &flake))
+        .collect::<Result<_>>()?;
+    let mut evaluated: Vec<(Target, f64)> = Vec::new();
+    if several {
+        // Each takes gigabytes of memory, so only two at once.
+        for pair in attrs.chunks(2) {
+            pair.iter().for_each(|a| eprintln!("evaluating {a} ..."));
+            let done: Vec<_> = std::thread::scope(|s| {
+                let jobs: Vec<_> = pair.iter().map(|a| s.spawn(|| timed_eval(a))).collect();
+                jobs.into_iter()
+                    .map(|j| j.join().expect("evaluation panicked"))
+                    .collect()
+            });
+            for d in done {
+                evaluated.push(d?);
+            }
+        }
+    }
+    let deploy_nodes = nix::deploy_nodes(&flake)?;
+    let on = || opts.on.as_ref().map(|h| h.0.clone());
+    let plan_for = |i: usize| -> Result<Prepared> {
+        let what = What::Switch {
+            host: Some(HostArg(names[i].clone())),
+            flake: flake.clone(),
+        };
+        prepare(&session, hosts, store, cfg, on(), &what, evaluated.get(i))
+    };
+
+    // All checks and questions first, so that nothing waits for an answer later.
+    let mut failed: Vec<(HostName, Error)> = Vec::new();
+    let mut jobs = Vec::new();
+    for (i, name) in names.iter().enumerate() {
+        if several {
+            eprintln!("\n== {name}");
+        }
+        let ready = (|| {
+            let mut p = plan_for(i)?;
+            show_changes(store, &p.flake, name)?;
+            let job = Job::new(&mut p, mode, deploy_nodes.contains(name.as_str()))?;
+            let choice = p.pick(cfg, &opts)?.candidate.builder.clone();
+            Ok((i, p, job, choice))
+        })();
+        match ready {
+            Ok(job) => jobs.push(job),
+            Err(e) if several => {
+                eprintln!("leaving out {name}: {e:#}");
+                failed.push((name.clone(), e));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    let mut built = Vec::new();
+    for (turn, (i, mut p, job, choice)) in jobs.into_iter().enumerate() {
+        let name = &names[i];
+        let result = (|| {
+            if turn > 0 {
+                // Builds so far may have made this one smaller, or moved the work.
+                eprintln!("\n== building {name}");
+                let remotes = std::mem::take(&mut p.remotes);
+                p = plan_for(i)?;
+                for (h, r) in remotes {
+                    p.remotes.entry(h).or_insert(r);
+                }
+            }
+            let best = p.plans.first().context("no usable builder")?;
+            // Keep to what was agreed to if it is still on offer.
+            let plan = p
+                .plans
+                .iter()
+                .find(|p| p.candidate.builder == choice)
+                .unwrap_or(best);
+            p.carry_out(plan, store, &opts)
+        })();
+        match result {
+            Ok(target) => built.push((p, job, target)),
+            Err(e) if several => {
+                eprintln!("{name} failed: {e:#}");
+                failed.push((name.clone(), e));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    for (p, job, target) in &built {
+        let name = &p.destination;
+        match job.activate(p, target, mode).and_then(|()| {
+            if matches!(mode, Mode::Switch | Mode::Boot) {
+                store.save_switched(&p.flake.url, name, &p.flake.inputs)?;
+            }
+            Ok(())
+        }) {
+            Ok(()) => {}
+            Err(e) if several => {
+                eprintln!("{name} failed: {e:#}");
+                failed.push((name.clone(), e));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if several {
+        let bad = |n: &HostName| failed.iter().find(|(f, _)| f == n);
+        eprintln!();
+        for n in &names {
+            match bad(n) {
+                None => eprintln!("{n}: done"),
+                Some((_, e)) => eprintln!("{n}: {}", last_line(e)),
+            }
+        }
+    }
+    if !failed.is_empty() {
+        bail!("{} of {} hosts failed", failed.len(), names.len());
+    }
+    Ok(())
+}
+
+/// How one machine is activated, settled before anything is built.
+struct Job {
+    kind: Kind,
+    as_root: bool,
+    deployed: bool,
+}
+
+impl Job {
+    fn new(p: &mut Prepared, mode: Mode, deployed: bool) -> Result<Self> {
+        // Find out now, not after a long build, whether the target is there.
+        let host = p.hosts.hosts.get(&p.destination);
+        let kind = host.map(|h| h.kind).unwrap_or_default();
+        let to = if p.destination == p.local {
+            Remote::Local
+        } else {
+            let host = host.context("that host is not in the hosts file")?;
+            p.session
+                .connect(&host.ssh)
+                .with_context(|| format!("connecting to {}", p.destination))?
+        };
+        let as_root = run::is_root(&to)?;
+        if p.destination != p.local {
+            p.remotes.insert(p.destination.clone(), RefCell::new(to));
+        }
+        // Reject an unsupported mode before building anything.
+        run::activation(&p.target.drv_path, kind, mode, as_root)?;
+        Ok(Self {
+            kind,
+            as_root,
+            deployed,
+        })
+    }
+
+    fn activate(&self, p: &Prepared, target: &Target, mode: Mode) -> Result<()> {
+        let system = target
+            .outputs
+            .get("out")
+            .context("the system has no \"out\" output")?;
+        eprintln!("activating on {} ...", p.destination);
+        if self.deployed {
+            // deploy-rs copies the derivations itself, path by path; this leaves
+            // it nothing to copy.
+            p.on_host(&p.destination, 1, |to| {
+                run::send_derivation(to, &target.drv_path, &p.closure, &p.flake, true)
+            })?;
+            return Remote::Local.interactive(&run::deploy(
+                &p.flake_ref,
+                p.destination.as_str(),
+                mode,
+            ));
+        }
+        p.activate(
+            system,
+            &run::activation(system, self.kind, mode, self.as_root)?,
+            mode,
+        )
     }
 }
 
@@ -1735,5 +2093,33 @@ fn duration(secs: f64) -> String {
         s if s < 90.0 => format!("{s:.0} s"),
         s if s < 5400.0 => format!("{:.0} min", s / 60.0),
         s => format!("{:.1} h", s / 3600.0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_command_line_parses() {
+        // Reading arguments back can panic if two share a name.
+        for line in [
+            "kyubey --hosts f init d",
+            "kyubey --hosts f hosts",
+            "kyubey --hosts f scan --cached",
+            "kyubey --hosts f trust . --set a,b --self c",
+            "kyubey --hosts f plan --on a build .#x",
+            "kyubey --hosts f plan switch a --flake .",
+            "kyubey --hosts f plan update a --flake .",
+            "kyubey --hosts f build .#x --no-link --on a --yes",
+            "kyubey --hosts f switch a b --flake . --mode boot --yes",
+            "kyubey --hosts f switch",
+            "kyubey --hosts f config",
+        ] {
+            let cli =
+                Cli::try_parse_from(line.split(' ')).unwrap_or_else(|e| panic!("{line}: {e}"));
+            assert_eq!(cli.hosts.as_deref(), Some(Path::new("f")), "{line}");
+        }
+        assert!(Cli::try_parse_from(["kyubey", "switch", "-x"]).is_err());
     }
 }

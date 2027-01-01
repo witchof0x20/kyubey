@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail};
 use std::{
     collections::BTreeMap,
     io::{BufRead, BufReader, IsTerminal, Read, Write},
-    os::unix::process::CommandExt,
+    os::unix::{fs::FileTypeExt, process::CommandExt},
     path::PathBuf,
     process::{Child, Command, ExitStatus, Stdio},
     sync::{
@@ -280,15 +280,21 @@ impl Session {
     }
 }
 
-/// Ctrl-C skips our cleanup and leaves an empty directory; sockets in it close
-/// by themselves. `remove_dir` refuses anything that is not empty.
-fn remove_stale(base: &std::path::Path) {
+/// Being killed skips our cleanup. Clear out the sockets of sessions whose
+/// process is gone, and nothing else: `remove_dir` needs an empty directory.
+pub fn remove_stale(base: &std::path::Path) {
     for e in std::fs::read_dir(base).into_iter().flatten().flatten() {
         let name = e.file_name();
         let pid = name
             .to_str()
             .and_then(|n| n.strip_prefix("kyubey-")?.parse::<u32>().ok());
         if pid.is_some_and(|p| !std::path::Path::new(&format!("/proc/{p}")).exists()) {
+            for f in std::fs::read_dir(e.path()).into_iter().flatten().flatten() {
+                let own = f.path().extension().is_some_and(|x| x == "lock");
+                if own || f.file_type().is_ok_and(|t| t.is_socket()) {
+                    let _ = std::fs::remove_file(f.path());
+                }
+            }
             let _ = std::fs::remove_dir(e.path());
         }
     }

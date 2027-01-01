@@ -22,6 +22,8 @@
           packages.default = craneLib.buildPackage {
             src = craneLib.cleanCargoSource ./.;
             strictDeps = true;
+            # For the tests.
+            nativeBuildInputs = [ pkgs.openssh ];
             meta.mainProgram = "kyubey";
           };
 

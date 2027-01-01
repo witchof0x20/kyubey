@@ -12,6 +12,7 @@ pub mod gather;
 pub mod history;
 pub mod hosts;
 pub mod hydra;
+pub mod inputs;
 pub mod link;
 pub mod machines;
 pub mod nix;

@@ -12,10 +12,13 @@ kyubey scan                  measure links between hosts, and our speed to them;
 kyubey hosts                 load, idle cores, power, disk, link speed
 kyubey trust [FLAKE]         choose which hosts may build for a project
 kyubey build .#foo           build on the best host, bring the result here
-kyubey switch [HOST]         build on the best host, activate on HOST
+kyubey switch [HOST...]      build on the best host, activate on HOST
                              (--mode switch|boot|test|dry-activate)
+                             several: build all, then activate one by one
 kyubey plan build .#foo      show the options only
 kyubey plan switch [HOST]
+kyubey plan update [HOST]    what updating each flake input would cost, without
+                             touching flake.lock
 ```
 
 It runs the best plan by itself when that is clear-cut, and asks when plans over

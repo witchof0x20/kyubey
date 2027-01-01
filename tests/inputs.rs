@@ -125,7 +125,7 @@ fn config() {
     }
 }
 
-const PROBE: &str = "kyubey-probe=1\nkernel=Linux\ncpus=16\nload=4.35\nidle_pct=62.5\ndisk_free_kb=1000\nbattery=0\nnix.system=x86_64-linux\nnix.extra-platforms=i686-linux\nnix.max-jobs=16\nnix.system-features=kvm big-parallel\ntrusted=1\nbuilders=\nsubstituters=https://cache.nixos.org/ http://home.lan:5000 -bad file:///x\nend=1\n";
+const PROBE: &str = "kyubey-probe=1\nkernel=Linux\ncpus=16\nload=4.35\nidle_pct=62.5\ndisk_free_kb=1000\nbattery=0\nnix.system=x86_64-linux\nnix.extra-platforms=i686-linux\nnix.max-jobs=16\nnix.system-features=kvm big-parallel\ntrusted=1\nbuilders=\nbuilds=3\nsubstituters=https://cache.nixos.org/ http://home.lan:5000 -bad file:///x\nend=1\n";
 
 #[test]
 fn probe() {
@@ -325,4 +325,37 @@ fn own_system_answers() {
         assert_eq!(parse_own(text).unwrap(), want, "{text:?}");
     }
     assert!(parse_own("y").is_err());
+}
+
+#[test]
+fn input_changes() {
+    use kyubey::inputs::{changes, direct};
+    let lock = |rev: &str, at: u64, extra: &str| {
+        let text = format!(
+            r#"{{"root":"r","nodes":{{"r":{{"inputs":{{"nixpkgs":"n","tool":"t","same":["nixpkgs"]{extra}}}}},
+            "n":{{"locked":{{"rev":"{rev}","lastModified":{at}}}}},"t":{{"locked":{{"narHash":"x"}}}},
+            "deep":{{"locked":{{"rev":"{rev}2","lastModified":1}}}}}}}}"#
+        );
+        direct(&serde_json::from_str(&text).unwrap())
+    };
+    let (old, new) = (
+        lock("a", 1_766_188_800, ""),
+        lock("b", 1_767_139_200, r#","new":"t""#),
+    );
+    assert_eq!(
+        old.len(),
+        2,
+        "only direct inputs, without ones that follow others"
+    );
+    let c = changes(&old, &new);
+    assert_eq!(c["nixpkgs"], "2025-12-20 -> 2025-12-31");
+    assert_eq!(c["new"], "added");
+    assert_eq!(c.len(), 2);
+    assert!(changes(&old, &old).is_empty());
+    let leap = lock("c", 1_709_164_800, "");
+    assert_eq!(changes(&old, &leap)["nixpkgs"], "2025-12-20 -> 2024-02-29");
+    assert_eq!(
+        changes(&old, &lock("d", 1_766_188_900, ""))["nixpkgs"],
+        "newer commit from 2025-12-20"
+    );
 }

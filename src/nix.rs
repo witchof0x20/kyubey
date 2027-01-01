@@ -1,6 +1,7 @@
 //! Questions for the local `nix`, and recognizers for its answers.
 use crate::{
     exec::{Remote, run, run_within},
+    inputs::{self, Inputs},
     run::shell_quote,
     timings::package,
     types::{CacheUrl, StorePath},
@@ -10,6 +11,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
+    path::Path,
     process::Command,
 };
 
@@ -29,6 +31,7 @@ pub struct Flake {
     pub private_inputs: usize,
     /// The newest Nixpkgs among the inputs.
     pub nixpkgs: Option<String>,
+    pub inputs: Inputs,
 }
 
 pub fn flake(flake_ref: &str) -> Result<Flake> {
@@ -83,6 +86,7 @@ pub fn flake(flake_ref: &str) -> Result<Flake> {
         .filter(|r| r.bytes().all(|b| b.is_ascii_hexdigit()))
         .map(|r| format!("github:NixOS/nixpkgs/{r}"));
     Ok(Flake {
+        inputs: inputs::direct(&m.locks),
         nixpkgs,
         url: m.resolved_url,
         source: m.path,
@@ -110,6 +114,39 @@ pub struct Target {
     pub outputs: BTreeMap<String, StorePath>,
 }
 
+/// Write what the lock file `from` would be after updating `only` this input, or
+/// all of them, to `to`. Leaves the flake itself alone.
+pub fn updated_lock(
+    flake_dir: &Path,
+    from: &Path,
+    only: Option<&str>,
+    to: &Path,
+) -> Result<Inputs> {
+    let mut c = nix();
+    c.current_dir(flake_dir)
+        .args(["flake", "update"])
+        .args(only);
+    c.arg("--reference-lock-file").arg(from);
+    c.arg("--output-lock-file").arg(to);
+    run(&mut c, b"").context("looking for updates")?;
+    let text = std::fs::read_to_string(to).context("reading the updated lock file")?;
+    Ok(inputs::direct(&serde_json::from_str(&text)?))
+}
+
+/// Evaluate as if `lock` were the flake's lock file.
+pub fn eval_with_lock(installable: &str, lock: &Path) -> Result<Target> {
+    let mut c = nix();
+    c.args([
+        "build",
+        "--dry-run",
+        "--json",
+        "--no-write-lock-file",
+        "--reference-lock-file",
+    ]);
+    c.arg(lock).args(["--", installable]);
+    parse_target(&run(&mut c, b"")?, installable)
+}
+
 /// Evaluate an installable without building it.
 pub fn eval(on: &Remote, installable: &str) -> Result<Target> {
     let args = ["build", "--dry-run", "--json", "--no-write-lock-file", "--"];
@@ -124,7 +161,11 @@ pub fn eval(on: &Remote, installable: &str) -> Result<Target> {
             b"",
         )?,
     };
-    let list: Vec<Target> = serde_json::from_str(&text).context("parsing evaluation result")?;
+    parse_target(&text, installable)
+}
+
+fn parse_target(text: &str, installable: &str) -> Result<Target> {
+    let list: Vec<Target> = serde_json::from_str(text).context("parsing evaluation result")?;
     let n = list.len();
     let Ok([t]) = <[Target; 1]>::try_from(list) else {
         bail!("expected one derivation, got {n}");
