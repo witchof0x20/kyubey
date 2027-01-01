@@ -41,7 +41,11 @@ impl Graph {
     /// Walks one dependency level at a time, so each level costs one batched
     /// query per host and cache. Only follows what some host lacks: walking as
     /// if nothing were present would descend into the whole bootstrap chain.
-    pub fn load(target: &Target, hosts: &[&Remote]) -> Result<Self> {
+    pub fn load(
+        target: &Target,
+        hosts: &[&Remote],
+        able: impl Fn(usize, &Req) -> bool,
+    ) -> Result<Self> {
         let root = &target.drv_path;
         let caches = nix::substituters()?;
         let mut g = Self {
@@ -85,13 +89,27 @@ impl Graph {
             let asked: BTreeSet<StorePath> = wanted.iter().map(|w| w.1.clone()).collect();
             let mut left = g.ask_hosts(hosts, &asked);
             for cache in &caches {
-                for (p, i) in nix::path_infos(&left, Some(cache))
-                    .with_context(|| format!("asking {cache}"))?
+                for (p, i) in
+                    nix::cache_infos(&left, cache).with_context(|| format!("asking {cache}"))?
                 {
                     left.remove(&p);
                     g.cached.insert(p, i.download_size);
                 }
             }
+            // A host that would get stuck here must not make us look further on
+            // its behalf: an ARM builder lacks everything an x86 system needs.
+            for (d, out) in wanted.iter().filter(|w| left.contains(&w.1)) {
+                let Some(req) = parsed.get(d).or_else(|| g.uncached.get(d)).map(Req::of) else {
+                    continue;
+                };
+                for (i, slot) in g.missing.iter_mut().enumerate() {
+                    if slot.as_ref().is_ok_and(|m| m.contains(out)) && !able(i, &req) {
+                        *slot = Err(anyhow!("cannot build {req}"));
+                    }
+                }
+            }
+            // Keep only what the remaining hosts lack.
+            left.retain(|p| g.missing.iter().flatten().any(|m| m.contains(p)));
             for (d, out) in wanted {
                 if left.contains(&out)
                     && let Some(drv) = parsed.remove(&d)
@@ -218,20 +236,16 @@ impl Need {
     }
 
     fn add(&mut self, path: &StorePath, drv: &Drv, probe: &Probe) {
-        let features = drv.features();
-        if !probe.supports_system(&drv.system)
-            || features.iter().any(|f| !probe.features.contains(*f))
-        {
-            self.beyond.insert(Req {
-                system: drv.system.clone(),
-                features: features.iter().map(|f| f.to_string()).collect(),
-            });
+        let req = Req::of(drv);
+        let big = req.features.contains("big-parallel");
+        if !req.met_by(probe) {
+            self.beyond.insert(req);
         }
         if drv.is_trivial() || drv.is_fixed_output() {
             self.work.trivial += 1;
         } else {
             self.work.heavy += 1;
-            self.work.heavy_core_secs += if features.contains(&"big-parallel") {
+            self.work.heavy_core_secs += if big {
                 BIG_PARALLEL_CORE_SECS
             } else {
                 HEAVY_CORE_SECS

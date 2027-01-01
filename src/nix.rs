@@ -202,6 +202,29 @@ impl AsRef<str> for StorePath {
     }
 }
 
+/// Nix asks a cache about one path at a time, so split large questions.
+const CACHE_QUERIES: usize = 16;
+
+/// Like `path_infos` for a binary cache, but in parallel.
+pub fn cache_infos(
+    paths: &BTreeSet<StorePath>,
+    url: &str,
+) -> Result<BTreeMap<StorePath, PathInfo>> {
+    let all: Vec<_> = paths.iter().collect();
+    let size = all.len().div_ceil(CACHE_QUERIES).max(8);
+    std::thread::scope(|s| {
+        let jobs: Vec<_> = all
+            .chunks(size)
+            .map(|c| s.spawn(move || path_infos(c.iter().copied(), Some(url))))
+            .collect();
+        let mut found = BTreeMap::new();
+        for j in jobs {
+            found.extend(j.join().expect("cache query panicked")?);
+        }
+        Ok(found)
+    })
+}
+
 /// Valid paths only. `store` is a cache URL, or `None` for the local store.
 pub fn path_infos<'a>(
     paths: impl IntoIterator<Item = &'a StorePath>,

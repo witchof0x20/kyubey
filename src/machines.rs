@@ -1,6 +1,10 @@
 //! Builders defined in a host's own Nix configuration. kyubey always overrides
 //! them, and passes back only the entries a build needs and the project trusts.
-use crate::types::{Address, HostName};
+use crate::{
+    drv::Drv,
+    probe::Probe,
+    types::{Address, HostName},
+};
 use anyhow::{Context, Result, bail};
 use std::collections::BTreeSet;
 
@@ -19,6 +23,19 @@ pub struct Machine {
 pub struct Req {
     pub system: String,
     pub features: BTreeSet<String>,
+}
+
+impl Req {
+    pub fn of(drv: &Drv) -> Self {
+        Self {
+            system: drv.system.clone(),
+            features: drv.features().into_iter().map(String::from).collect(),
+        }
+    }
+    /// Whether a host can do this without help.
+    pub fn met_by(&self, p: &Probe) -> bool {
+        p.supports_system(&self.system) && self.features.is_subset(&p.features)
+    }
 }
 
 impl std::fmt::Display for Req {

@@ -6,7 +6,7 @@ use kyubey::{
     exec::{Remote, Session, endpoint},
     gather::{Closure, Graph, Need},
     hosts::{self, Cores, HostsFile, Kind},
-    machines::{self, Machine},
+    machines::{self, Machine, Req},
     nix::{self, Flake, Target},
     plan::{self, Candidate, Decision, Plan},
     probe::{self, Probe},
@@ -556,9 +556,31 @@ fn prepare(
         .collect();
     // Comparing stores with every host is the slow part; skip those --on rules out.
     ready.retain(|(n, _, _)| on.as_ref().is_none_or(|o| o == n));
+    ready.retain(|(n, _, p)| {
+        let ok = p.trusted_user || p.builders.is_empty();
+        if !ok {
+            let why = "your user there may not turn off its system builders";
+            ruled_out.push((n.clone(), why.into()));
+        }
+        ok
+    });
+    let entries: Vec<Vec<(HostName, Machine)>> = ready
+        .iter()
+        .map(|(n, _, p)| {
+            machines::parse_list(&p.builders)
+                .into_iter()
+                .filter_map(|m| {
+                    let (h, _) = helper_hosts.iter().find(|(_, a)| a.contains(&m.host))?;
+                    (h != n).then(|| (h.clone(), m))
+                })
+                .collect()
+        })
+        .collect();
+    let able =
+        |i: usize, r: &Req| r.met_by(&ready[i].2) || entries[i].iter().any(|(_, m)| m.covers(r));
     let remotes: Vec<&Remote> = ready.iter().map(|(_, r, _)| r).collect();
     let (graph, transfers) = std::thread::scope(|s| {
-        let graph = s.spawn(|| Graph::load(&target, &remotes));
+        let graph = s.spawn(|| Graph::load(&target, &remotes, able));
         let transfers = Closure::load(&target.drv_path).map(|closure| {
             let needs = std::thread::scope(|t| {
                 let jobs: Vec<_> = remotes
@@ -592,30 +614,15 @@ fn prepare(
     // metadata, which deploy-rs would then build again.
     let deployed = matches!(what, What::Switch { .. })
         && nix::deploy_nodes(&flake_ref)?.contains(destination.as_str());
-    for ((n, _, p), need) in ready.iter().zip(needs) {
+    for (((n, _, p), entries), need) in ready.iter().zip(&entries).zip(needs) {
         let need = match need {
             Ok(x) => x,
             Err(e) => {
-                ruled_out.push((
-                    n.clone(),
-                    format!("could not compare stores: {}", last_line(&e)),
-                ));
+                ruled_out.push((n.clone(), last_line(&e)));
                 continue;
             }
         };
-        if !p.trusted_user && !p.builders.is_empty() {
-            let why = "your user there may not turn off its system builders";
-            ruled_out.push((n.clone(), why.into()));
-            continue;
-        }
-        let entries: Vec<_> = machines::parse_list(&p.builders)
-            .into_iter()
-            .filter_map(|m| {
-                let (h, _) = helper_hosts.iter().find(|(_, a)| a.contains(&m.host))?;
-                (h != n).then(|| (h.clone(), m))
-            })
-            .collect();
-        let helpers = match machines::choose(&need.beyond, &entries) {
+        let helpers = match machines::choose(&need.beyond, entries) {
             Ok(h) => h,
             Err(why) => {
                 ruled_out.push((n.clone(), why.join(", ")));
