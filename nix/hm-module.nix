@@ -46,6 +46,11 @@ in
             default = 3.0;
             description = "How many times worse a local build counts while on battery.";
           };
+          reconnect_minutes = lib.mkOption {
+            type = lib.types.ints.between 0 1440;
+            default = 5;
+            description = "How long to keep trying to reconnect to a host before going on without it.";
+          };
           hydra = lib.mkOption {
             type = lib.types.bool;
             default = false;

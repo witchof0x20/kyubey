@@ -3,7 +3,8 @@
 use kyubey::{
     exec::{Remote, Session},
     nix,
-    run::{Delivery, deliver},
+    run::deliver,
+    transfer::Options,
     types::{SshDest, StorePath},
 };
 
@@ -28,11 +29,11 @@ fn direct_copy() {
     );
     let (f, t) = (var("KYUBEY_FROM"), var("KYUBEY_TO"));
     // Not through `deliver`, which would hide a failure by relaying.
-    kyubey::direct::copy(s.dir(), &f, &t, &[&path], true).unwrap();
+    kyubey::direct::copy(s.dir(), &f, &t, &[&path]).unwrap();
     assert!(nix::missing(&to, [&path]).unwrap().is_empty());
-    let how = Delivery {
+    let how = Options {
         compress: false,
-        use_cache: true,
+        caches: None,
         direct: None,
     };
     deliver(&from, &to, &[&path], &how).unwrap();
@@ -76,5 +77,43 @@ fn hydra_lookup() {
     assert!(
         saved.contains("surely-not-in-nixpkgs"),
         "remembered, so not checked again"
+    );
+}
+
+/// Copies KYUBEY_PATH and all it needs, and compares the time with the model.
+#[test]
+#[ignore]
+fn stream_from_here() {
+    let s = Session::new().unwrap();
+    let to = connect(&s, "KYUBEY_TO");
+    let path: StorePath = var("KYUBEY_PATH");
+    let closure = nix::closure_on(&Remote::Local, &[&path]).unwrap();
+    let missing = nix::missing(&to, &closure).unwrap();
+    let bytes: u64 = nix::path_infos(&missing)
+        .unwrap()
+        .values()
+        .map(|i| i.nar_size)
+        .sum();
+    let link = kyubey::transfer::Link {
+        bps: to.throughput(true).ok(),
+        rtt: to.round_trip().ok(),
+    };
+    let start = std::time::Instant::now();
+    let how = Options {
+        compress: true,
+        caches: None,
+        direct: None,
+    };
+    kyubey::transfer::copy(&Remote::Local, &to, &[&path], &how).unwrap();
+    let took = start.elapsed().as_secs_f64();
+    assert!(nix::missing(&to, &closure).unwrap().is_empty());
+    println!(
+        "{} paths, {} MB, {link:?}",
+        missing.len(),
+        bytes / 1_000_000
+    );
+    println!(
+        "took {took:.0} s, model says {:.0} s",
+        link.stream_secs(missing.len(), bytes)
     );
 }

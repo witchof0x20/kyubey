@@ -36,16 +36,37 @@ Hosts that the flake lists under `deploy.nodes` are activated with deploy-rs,
 others with `nixos-rebuild` on the host itself. Macs are activated the way
 `darwin-rebuild switch` does it (`--mode switch` or `dry-activate`).
 
+## When something goes wrong
+
+- A dead connection is noticed within about a minute. kyubey reconnects, trying
+  each of the host's addresses, and carries on; Nix keeps what was finished.
+- If a host stays away for `settings.reconnect_minutes` (5), kyubey goes on with the
+  best plan that does without it, except when one was chosen with `--on`.
+- Builds on other hosts stop by themselves within about two minutes of kyubey
+  disappearing, however it ended.
+- If the connection drops while activating, kyubey reconnects and checks which
+  system is running instead of activating again.
+
+Each run is logged to `~/.local/share/kyubey/runs.jsonl`, estimates next to what
+really happened, and improves later estimates. The log stays on this machine.
+
 ## What gets sent where
 
 - Each host downloads what its own `substituters` have, unless the scan shows
   that sending it from here is faster.
 - Results already in the local store are sent to a builder when that is estimated
   to be faster than building them there.
+- Paths are sent as one stream. Nix's own copy commands wait for an answer after
+  each path, which for the thousands of files describing a system can take an hour
+  on a slow link. Estimates use upload and download speed, round trip and the
+  number of paths, according to how each transfer works.
 - Results go straight from one host to another if the scan found a direct link,
   otherwise through this machine. For that the source host is lent the target's
   ssh key through a forwarded agent: the key itself stays here, and OpenSSH limits
   it to that one hop and two minutes.
+
+kyubey looks at the local store first. If everything is here, or the rest is quick
+to do, it does not ask other hosts at all.
 
 ## Which hosts can build
 

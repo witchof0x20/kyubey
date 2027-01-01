@@ -1,14 +1,14 @@
 //! Carrying out a plan: send, build, collect, activate.
 use crate::{
-    direct,
     exec::{Remote, run},
     gather::Closure,
     hosts::Kind,
     nix::{self, Flake},
+    transfer::{self, Options},
     types::{SshDest, StorePath},
 };
 use anyhow::{Context, Result, bail};
-use std::{collections::BTreeMap, path::Path, process::Command};
+use std::{collections::BTreeMap, process::Command};
 
 #[derive(Clone, Copy, Debug, PartialEq, clap::ValueEnum)]
 pub enum Mode {
@@ -45,6 +45,35 @@ fn strings(v: &[&str]) -> Vec<String> {
     v.iter().map(|s| s.to_string()).collect()
 }
 
+/// Sets `$d` to a private directory on the other host.
+pub const LEASE_DIR: &str = r#"d=${XDG_RUNTIME_DIR:-$HOME/.cache/kyubey}"#;
+
+/// Runs a command that ends soon after we stop renewing its lease.
+/// Arguments: key, minutes the lease lasts, seconds between checks, command...
+/// The command stays in the foreground so that Ctrl-C reaches it.
+pub const LEASE: &str = r#"
+d=${XDG_RUNTIME_DIR:-$HOME/.cache/kyubey}
+[ -d "$d" ] || mkdir -p -m 700 "$d" || exit 1
+l=$d/kyubey-lease-$1; age=$2; tick=$3; shift 3
+pid=$l.$$
+touch "$l" || exit 1
+(
+  while sleep "$tick"; do
+    # Another run with this key may have ended and removed it.
+    [ -e "$l" ] || { touch "$l"; continue; }
+    [ -n "$(find "$l" -mmin "-$age" 2>/dev/null)" ] && continue
+    kill "$(cat "$pid")" 2>/dev/null
+    break
+  done
+) </dev/null >/dev/null 2>&1 &
+w=$!
+trap 'kill "$w" 2>/dev/null; rm -f "$pid" "$l"' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+sh -c 'echo $$ > "$0"; exec "$@"' "$pid" "$@"
+"#;
+
 /// Always sets `--builders`, so the host's own builders never get work that
 /// this project's trust list does not allow.
 pub fn build_args<'a>(
@@ -60,6 +89,14 @@ pub fn build_args<'a>(
         "--builders",
         &builders.join(" ; "),
     ]));
+    // By default Nix waits five minutes for a download that has stopped.
+    for (name, value) in [
+        ("connect-timeout", "10"),
+        ("stalled-download-timeout", "30"),
+        ("download-attempts", "8"),
+    ] {
+        a.extend(strings(&["--option", name, value]));
+    }
     if let Some((jobs, cores)) = limit {
         a.extend(strings(&[
             "--max-jobs",
@@ -128,18 +165,6 @@ fn dest(r: &Remote) -> Option<&SshDest> {
     }
 }
 
-fn copy_closure(args: &[&str], paths: &[&StorePath], compress: bool) -> Result<()> {
-    let mut c = Command::new("nix-copy-closure");
-    c.args(args).args(paths.iter().map(|p| p.as_str()));
-    let opts = if compress {
-        "-T -o BatchMode=yes -o Compression=yes"
-    } else {
-        "-T -o BatchMode=yes"
-    };
-    c.env("NIX_SSHOPTS", opts);
-    visible(&mut c)
-}
-
 pub fn visible(c: &mut Command) -> Result<()> {
     let status = c
         .status()
@@ -181,7 +206,7 @@ pub fn send_derivation(
         });
     }
     eprintln!("sending derivations to {d} ...");
-    copy_closure(&["--to", d.as_str()], &[drv], compress)
+    transfer::copy(&Remote::Local, to, &[drv], &plain(compress))
 }
 
 /// Send only the flake's source and evaluate there.
@@ -193,7 +218,7 @@ pub fn eval_remotely(
 ) -> Result<nix::Target> {
     let d = dest(on).context("remote evaluation needs a remote host")?;
     eprintln!("sending the flake to {d} ...");
-    copy_closure(&["--to", d.as_str()], &[&flake.source], compress)?;
+    transfer::copy(&Remote::Local, on, &[&flake.source], &plain(compress))?;
     eprintln!("evaluating on {d} ...");
     nix::eval(
         on,
@@ -201,89 +226,35 @@ pub fn eval_remotely(
     )
 }
 
+fn plain(compress: bool) -> Options<'static> {
+    Options {
+        compress,
+        caches: None,
+        direct: None,
+    }
+}
+
 /// Results that are here and quicker to send than to build there.
-pub fn send_results(
-    to: &Remote,
-    paths: &[StorePath],
-    compress: bool,
-    use_cache: bool,
-) -> Result<()> {
+pub fn send_results(to: &Remote, paths: &[StorePath], how: &Options) -> Result<()> {
     let Some(d) = dest(to).filter(|_| !paths.is_empty()) else {
         return Ok(());
     };
     eprintln!("sending {} finished results to {d} ...", paths.len());
-    let paths: Vec<_> = paths.iter().collect();
-    copy_closure(
-        &[&["--to", d.as_str()][..], cache_flag(use_cache)].concat(),
-        &paths,
-        compress,
-    )
-}
-
-fn cache_flag(use_cache: bool) -> &'static [&'static str] {
-    if use_cache {
-        &["--use-substitutes"]
-    } else {
-        &[]
-    }
-}
-
-pub struct Delivery<'a> {
-    pub compress: bool,
-    /// Let the receiver prefer its own caches.
-    pub use_cache: bool,
-    /// Where to put a private socket; set if a direct copy is worth trying.
-    pub direct: Option<&'a Path>,
+    transfer::copy(&Remote::Local, to, &paths.iter().collect::<Vec<_>>(), how)
 }
 
 /// Make `outputs` valid on `to`, which may be this machine.
-pub fn deliver(from: &Remote, to: &Remote, outputs: &[&StorePath], how: &Delivery) -> Result<()> {
+pub fn deliver(from: &Remote, to: &Remote, outputs: &[&StorePath], how: &Options) -> Result<()> {
     if nix::missing(to, outputs.iter().copied())?.is_empty() {
         return Ok(());
     }
-    let flag = cache_flag(how.use_cache);
     match (dest(from), dest(to)) {
         (None, None) => bail!("the build did not produce its outputs"),
-        (Some(f), None) => {
-            eprintln!("fetching the result from {f} ...");
-            copy_closure(
-                &[flag, &["--from", f.as_str()]].concat(),
-                outputs,
-                how.compress,
-            )
-        }
-        (None, Some(t)) => {
-            eprintln!("sending the result to {t} ...");
-            copy_closure(
-                &[flag, &["--to", t.as_str()]].concat(),
-                outputs,
-                how.compress,
-            )
-        }
-        (Some(f), Some(t)) => {
-            if let Some(dir) = how.direct {
-                eprintln!("copying the result from {f} straight to {t} ...");
-                match direct::copy(dir, f, t, outputs, how.use_cache) {
-                    Ok(()) => return Ok(()),
-                    Err(e) => eprintln!("that did not work: {e:#}"),
-                }
-            }
-            // Streams through here without being stored here.
-            eprintln!("relaying the result from {f} to {t} ...");
-            let mut c = nix::nix();
-            c.args(["copy", "--no-check-sigs"])
-                .args(how.use_cache.then_some("--substitute-on-destination"))
-                .args([
-                    "--from",
-                    &format!("ssh://{f}"),
-                    "--to",
-                    &format!("ssh://{t}"),
-                ])
-                .args(outputs.iter().map(|p| p.as_str()))
-                .env("NIX_SSHOPTS", "-T -o BatchMode=yes");
-            visible(&mut c)
-        }
+        (Some(f), None) => eprintln!("fetching the result from {f} ..."),
+        (None, Some(t)) => eprintln!("sending the result to {t} ..."),
+        (Some(f), Some(t)) => eprintln!("copying the result from {f} to {t} ..."),
     }
+    transfer::copy(from, to, outputs, how)
 }
 
 pub fn is_root(r: &Remote) -> Result<bool> {

@@ -20,7 +20,7 @@ pub const TEMPLATE: &str = r#"# Machines kyubey may use. This file describes you
 # reserve_cores = 4       with "dynamic", always leave this many idle cores alone.
 "#;
 
-#[derive(Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostsFile {
     #[serde(default)]

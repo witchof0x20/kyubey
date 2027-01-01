@@ -4,7 +4,8 @@
 //! for two minutes, and that OpenSSH restricts to this one hop. It cannot use
 //! the key to reach anything else, or from anywhere else.
 use crate::{
-    exec::{Endpoint, endpoint, run},
+    exec::{Endpoint, KEEPALIVE, REMOTE_PATH, endpoint, run},
+    nix,
     run::{shell_quote, visible},
     types::{SshDest, StorePath},
 };
@@ -51,6 +52,8 @@ pub fn config(to: &Endpoint) -> String {
   ForwardAgent no
   BatchMode yes
   ConnectTimeout 8
+  ServerAliveInterval 5
+  ServerAliveCountMax 4
 ",
         to.address, to.port, to.user
     )
@@ -143,14 +146,8 @@ fn host_keys(dest: &SshDest, e: &Endpoint) -> Result<String> {
     Ok(out)
 }
 
-/// Copy `paths` from one host straight to another.
-pub fn copy(
-    dir: &Path,
-    from: &SshDest,
-    to: &SshDest,
-    paths: &[&StorePath],
-    use_cache: bool,
-) -> Result<()> {
+/// Stream exactly `paths` from one host straight to another.
+pub fn copy(dir: &Path, from: &SshDest, to: &SshDest, paths: &[&StorePath]) -> Result<()> {
     let hop = Hop {
         from: endpoint(from)?,
         to: endpoint(to)?,
@@ -178,31 +175,28 @@ pub fn copy(
 
     // Everything on the source lives in one directory that its shell removes.
     // `ssh -n` and `</dev/null`, or they would read the rest of this script.
-    let list: Vec<_> = paths.iter().map(|p| shell_quote(p.as_str())).collect();
     let script = format!(
-        r#"PATH="$PATH:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin"
+        r#"{path}
+set -o pipefail
 d=$(mktemp -d) || exit 1
 trap 'rm -rf "$d"' EXIT
 trap 'exit 1' HUP INT TERM
 printf %s {known} > "$d/known_hosts"
 printf %s {config} | sed "s|%d|$d|" > "$d/config"
 ssh -n -F "$d/config" target true || exit 1
-NIX_SSHOPTS="-F $d/config" nix --extra-experimental-features nix-command copy --no-check-sigs {cache} --to ssh://target {paths} </dev/null
+{export} </dev/null | ssh -F "$d/config" target {import}
 "#,
+        path = REMOTE_PATH.trim(),
         known = shell_quote(&known),
         config = shell_quote(&config(&hop.to)),
-        cache = if use_cache {
-            "--substitute-on-destination"
-        } else {
-            ""
-        },
-        paths = list.join(" "),
+        export = nix::export_command(paths),
+        import = shell_quote(&format!("{REMOTE_PATH}nix-store --import >/dev/null")),
     );
     // A connection of its own: the shared one has no agent forwarding.
     visible(
         Command::new("ssh")
-            .args(["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6"])
-            .args(["-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=4"])
+            .args(["-T", "-o", "BatchMode=yes"])
+            .args(KEEPALIVE)
             .args([
                 "-o",
                 "ControlMaster=no",
@@ -216,7 +210,7 @@ NIX_SSHOPTS="-F $d/config" nix --extra-experimental-features nix-command copy --
             .args([
                 "--",
                 from.as_str(),
-                &format!("sh -c {}", shell_quote(&script)),
+                &format!("bash -c {}", shell_quote(&script)),
             ])
             .stdin(Stdio::null()),
     )

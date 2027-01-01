@@ -1,5 +1,5 @@
 //! Scoring. Pure: everything measured arrives in a `Candidate`.
-use crate::{config::Config, types::HostName};
+use crate::{config::Config, transfer::Link, types::HostName};
 
 /// Guesses for packages that were never built here.
 pub const HEAVY_CORE_SECS: f64 = 300.0;
@@ -12,9 +12,7 @@ pub const MIN_POWER: f64 = 0.2;
 /// Plans this close, as a fraction, are equally good.
 const SAME: f64 = 0.05;
 /// Below this, answering a question takes longer than picking wrong.
-const WORTH_ASKING_SECS: f64 = 60.0;
-/// Assumed when a link has never been measured.
-pub const UNKNOWN_BPS: f64 = 1e6;
+pub const WORTH_ASKING_SECS: f64 = 60.0;
 
 #[derive(Clone, Debug, Default)]
 pub struct Work {
@@ -46,8 +44,11 @@ pub struct Candidate {
     pub remote_eval: bool,
     pub on_battery: bool,
     pub upload_bytes: u64,
+    pub upload_paths: usize,
     /// Bytes per second from here to the builder, if measured.
     pub upload_bps: Option<f64>,
+    /// Seconds to the builder and back, if measured.
+    pub rtt: Option<f64>,
     pub eval_secs: f64,
     /// Free cores, counted in cores of this machine.
     pub cores: f64,
@@ -108,7 +109,11 @@ pub fn rank(candidates: Vec<Candidate>, cfg: &Config) -> Vec<Plan> {
     let mut plans: Vec<Plan> = candidates
         .into_iter()
         .map(|c| {
-            let upload_secs = c.upload_bytes as f64 / c.upload_bps.unwrap_or(UNKNOWN_BPS).max(1.0);
+            let link = Link {
+                bps: c.upload_bps,
+                rtt: c.rtt,
+            };
+            let upload_secs = link.stream_secs(c.upload_paths, c.upload_bytes);
             let build_secs = c.guessed_build_secs() * c.correction;
             let penalty = if c.local && c.on_battery {
                 cfg.battery_penalty

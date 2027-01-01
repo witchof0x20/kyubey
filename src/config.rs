@@ -18,6 +18,8 @@ pub struct Config {
     /// Look up build times on hydra.nixos.org for Nixpkgs packages that none of
     /// our machines have built. Hydra sees their names.
     pub hydra: bool,
+    /// How long to keep trying to reconnect to a host before going on without it.
+    pub reconnect_minutes: u64,
 }
 
 impl Default for Config {
@@ -28,6 +30,7 @@ impl Default for Config {
             close_margin: 0.2,
             battery_penalty: 3.0,
             hydra: false,
+            reconnect_minutes: 5,
         }
     }
 }
@@ -40,6 +43,9 @@ impl Config {
         }
         if !(1.0..=1000.0).contains(&c.battery_penalty) {
             bail!("battery_penalty must be between 1 and 1000");
+        }
+        if c.reconnect_minutes > 24 * 60 {
+            bail!("reconnect_minutes must be at most a day");
         }
         if c.hosts_file.as_ref().is_some_and(|p| !p.is_absolute()) {
             bail!("hosts_file must be an absolute path");

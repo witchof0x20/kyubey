@@ -6,11 +6,12 @@ use crate::{
     nix::{self, Flake, PathInfo, Target},
     plan::{
         BIG_PARALLEL_CORE_SECS, HEAVY_CORE_SECS, MIN_POWER, Offload, REPACKAGE_SECS, TRIVIAL_SECS,
-        UNKNOWN_BPS, Work,
+        Work,
     },
     probe::Probe,
     reuse::{Node, cache_wins, pick},
     timings::{TYPICAL_WIDTH, Timings, package},
+    transfer::Link,
     types::{CacheUrl, HostName, StorePath},
 };
 use anyhow::{Context, Result, anyhow};
@@ -304,6 +305,9 @@ pub fn read_drv(p: &StorePath) -> Result<Drv> {
 /// What is known about one host's speed.
 pub struct Speed {
     pub up_bps: Option<f64>,
+    /// From there to here.
+    pub down_bps: Option<f64>,
+    pub rtt: Option<f64>,
     pub cache_bps: Option<f64>,
     pub cores: f64,
     /// How much longer one of its cores takes than one of ours.
@@ -312,6 +316,19 @@ pub struct Speed {
 }
 
 impl Speed {
+    pub fn up(&self) -> Link {
+        Link {
+            bps: self.up_bps,
+            rtt: self.rtt,
+        }
+    }
+    pub fn down(&self) -> Link {
+        Link {
+            bps: self.down_bps,
+            rtt: self.rtt,
+        }
+    }
+
     /// Its free cores, counted in cores of this machine.
     pub fn power(&self) -> f64 {
         self.cores / self.slowness
@@ -350,8 +367,6 @@ pub struct Helper<'a> {
     pub remote: &'a Remote,
     pub probe: &'a Probe,
     pub speed: &'a Speed,
-    /// From there to here.
-    pub down_bps: Option<f64>,
 }
 
 /// A build that takes this long is worth mentioning.
@@ -502,6 +517,9 @@ pub struct Need {
     /// Results to send from here instead of building them there.
     pub reuse: Vec<StorePath>,
     pub reuse_bytes: u64,
+    /// Store paths behind `drv_upload` and `reuse_bytes`.
+    pub drv_paths: usize,
+    pub reuse_paths: usize,
     pub steps: Vec<Step>,
     /// What this host cannot build itself.
     pub beyond: BTreeSet<Req>,
@@ -521,6 +539,7 @@ impl Need {
                 n.self_fetch += i.nar_size;
             } else {
                 n.drv_upload += i.nar_size;
+                n.drv_paths += 1;
             }
         }
         if missing.contains(&flake.source) {
@@ -611,8 +630,11 @@ impl Need {
                 upload: here.uploads(&wanted[id]),
             })
             .collect();
-        let bps = speed.up_bps.unwrap_or(UNKNOWN_BPS).max(1.0);
-        let path_secs: Vec<f64> = here.sizes.iter().map(|s| *s as f64 / bps).collect();
+        let path_secs: Vec<f64> = here
+            .sizes
+            .iter()
+            .map(|s| speed.up().path_secs(*s))
+            .collect();
         let picked = pick(&nodes, &roots, &path_secs);
 
         let mut sent = BTreeSet::new();
@@ -640,6 +662,7 @@ impl Need {
         }
         self.fetch_bytes = g.download_bytes(index, fetched);
         self.work.chain_secs = chain_secs(&self.steps, |i| self.steps[i].secs(speed));
+        self.reuse_paths = sent.len();
         self.reuse_bytes = sent.iter().map(|i| here.sizes[*i]).sum();
         self.heavy.sort();
         Ok(())
@@ -664,6 +687,31 @@ impl Need {
         };
     }
 
+    /// What a result built elsewhere takes to bring back: paths and bytes.
+    /// `running` names what the destination runs now, if known; build-only
+    /// outputs stay behind.
+    pub fn result_size(&self, running: Option<&HashSet<String>>) -> Result<(usize, u64)> {
+        let stays = |p: &str| running.map_or(p.ends_with("-deps"), |r| !r.contains(p));
+        let back: Vec<&Step> = self
+            .steps
+            .iter()
+            .filter(|s| !stays(package_of(&s.drv)))
+            .collect();
+        let heavy = back
+            .iter()
+            .filter(|s| s.heavy)
+            .map(|s| package_of(&s.drv).to_string());
+        let sizes = nix::earlier_sizes(&heavy.collect())?;
+        let size = |s: &&Step| match s.heavy {
+            true => sizes
+                .get(package_of(&s.drv))
+                .copied()
+                .unwrap_or(UNKNOWN_OUTPUT),
+            false => SMALL_OUTPUT,
+        };
+        Ok((back.len(), back.iter().map(size).sum()))
+    }
+
     /// What it would take to have a helper build the steps its entry accepts.
     pub fn offload(&self, helper: &Helper, here: &Speed) -> Result<Option<Offload>> {
         let Helper {
@@ -672,7 +720,6 @@ impl Need {
             remote: to,
             probe,
             speed: there,
-            down_bps,
         } = *helper;
         let moved: BTreeSet<usize> = (0..self.steps.len())
             .filter(|i| entry.covers(&self.steps[*i].req))
@@ -694,10 +741,7 @@ impl Need {
                 );
             }
         }
-        let up = Here::find(to, needs.iter(), &probe.caches, there)?
-            .sizes
-            .iter()
-            .sum::<u64>();
+        let up = Here::find(to, needs.iter(), &probe.caches, there)?.sizes;
         // What is not built yet, going by its predecessor.
         let between: BTreeSet<usize> = moved
             .iter()
@@ -716,9 +760,10 @@ impl Need {
                 .copied()
                 .unwrap_or(UNKNOWN_OUTPUT) as f64
         };
-        let down = |i: &usize| size(i) / down_bps.unwrap_or(UNKNOWN_BPS).max(1.0);
-        let up_bps = there.up_bps.unwrap_or(UNKNOWN_BPS).max(1.0);
-        let up_secs = (up as f64 + between.iter().map(size).sum::<f64>()) / up_bps;
+        // The Nix daemon makes these copies, path by path.
+        let down = |i: &usize| there.down().stepwise_secs(1, size(i));
+        let up_bytes = up.iter().sum::<u64>() as f64 + between.iter().map(size).sum::<f64>();
+        let up_secs = there.up().stepwise_secs(up.len() + between.len(), up_bytes);
         let chain = chain_secs(&self.steps, |i| {
             if moved.contains(&i) {
                 self.steps[i].secs(there) + down(&i)
@@ -739,3 +784,5 @@ impl Need {
 
 /// Assumed for a package with no earlier version here.
 const UNKNOWN_OUTPUT: u64 = 50_000_000;
+/// A config file, a unit, a tree of links.
+const SMALL_OUTPUT: u64 = 4_000;

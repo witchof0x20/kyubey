@@ -450,3 +450,41 @@ fn downloads_count_each_path_once() {
     let info = |p: &StorePath| (*p != c).then_some((10, refs.as_slice()));
     assert_eq!(kyubey::gather::closure_bytes([&a, &a, &b], info), 20);
 }
+
+#[test]
+fn learning_from_runs() {
+    use kyubey::runlog::{build_only, learn_speed};
+    assert_eq!(build_only(100.0, 20.0), Some(80.0));
+    assert_eq!(build_only(100.0, 80.0), None, "mostly a download");
+    assert_eq!(
+        learn_speed(Some(2e6), 1000, 1.0),
+        Some(2e6),
+        "too small to count"
+    );
+    assert_eq!(learn_speed(Some(2e6), 40_000_000, 10.0), Some(3e6));
+    assert_eq!(learn_speed(None, 40_000_000, 10.0), Some(4e6));
+}
+
+#[test]
+fn transfers_are_modelled_by_protocol() {
+    use kyubey::transfer::Link;
+    let far = Link {
+        bps: Some(5e6),
+        rtt: Some(0.08),
+    };
+    // Measured on a real link: 150 small paths in 27 s one by one, about 1900
+    // in 4 s as a stream.
+    let stepwise = far.stepwise_secs(150, 750e3);
+    assert!((22.0..33.0).contains(&stepwise), "{stepwise}");
+    let stream = far.stream_secs(1900, 9_000_000);
+    assert!((3.0..9.0).contains(&stream), "{stream}");
+    // Describing a system is an hour's work one way, a minute's the other.
+    assert!(far.stepwise_secs(22_454, 100e6) > 3600.0);
+    assert!(far.stream_secs(22_454, 100_000_000) < 90.0);
+    let near = Link {
+        bps: Some(100e6),
+        rtt: Some(0.0005),
+    };
+    assert!(near.stepwise_secs(150, 750e3) < 1.0);
+    assert_eq!(far.stream_secs(0, 0), 0.0);
+}

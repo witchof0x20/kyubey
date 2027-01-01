@@ -1,37 +1,94 @@
 //! Running things here and over ssh.
 use crate::{
     hosts::HostsFile,
-    run::shell_quote,
+    link::Dropped,
+    run::{LEASE, LEASE_DIR, shell_quote},
     types::{Address, HostName, SshDest, UserName},
 };
 use anyhow::{Context, Result, bail};
 use std::{
     collections::BTreeMap,
     io::{BufRead, BufReader, IsTerminal, Read, Write},
+    os::unix::process::CommandExt,
     path::PathBuf,
-    process::{Command, Stdio},
-    time::Instant,
+    process::{Child, Command, ExitStatus, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::RecvTimeoutError,
+    },
+    time::{Duration, Instant},
 };
 
 /// Non-interactive shells on macOS lack the Nix profile.
-const REMOTE_PATH: &str =
+pub const REMOTE_PATH: &str =
     r#"PATH="$PATH:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin"; "#;
 
-/// Run to completion, feeding `input`, and return stdout.
+/// Notice a dead connection within about 20 seconds.
+pub const KEEPALIVE: [&str; 6] = [
+    "-o",
+    "ConnectTimeout=6",
+    "-o",
+    "ServerAliveInterval=5",
+    "-o",
+    "ServerAliveCountMax=4",
+];
+
+/// For questions to another host. Generous, since a slow answer is fine.
+const ANSWER: Duration = Duration::from_secs(10 * 60);
+/// For a command that does nothing.
+const PING: Duration = Duration::from_secs(15);
+/// Between signs of life during a long command.
+const HEARTBEAT: Duration = Duration::from_secs(15);
+/// Missed in a row before a connection counts as dead.
+const MISSES: u32 = 3;
+
+/// Run to completion, feeding `input`, and return stdout. For local commands
+/// that may take as long as they need.
 pub fn run(cmd: &mut Command, input: &[u8]) -> Result<String> {
+    run_until(cmd, input, None)
+}
+
+/// Like `run`, but killed after `limit`.
+pub fn run_within(cmd: &mut Command, input: &[u8], limit: Duration) -> Result<String> {
+    run_until(cmd, input, Some(limit))
+}
+
+fn run_until(cmd: &mut Command, input: &[u8], limit: Option<Duration>) -> Result<String> {
     let name = cmd.get_program().to_string_lossy().into_owned();
-    let mut child = cmd
-        .stdin(Stdio::piped())
+    cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("starting {name}"))?;
+        .stderr(Stdio::piped());
+    if limit.is_some() {
+        // Its own group, so that the deadline also reaches its children.
+        cmd.process_group(0);
+    }
+    let mut child = cmd.spawn().with_context(|| format!("starting {name}"))?;
+    let pid = child.id();
     let mut stdin = child.stdin.take().expect("stdin is piped");
-    let out = std::thread::scope(|s| {
+    let (done, finished) = std::sync::mpsc::channel::<()>();
+    let (out, expired) = std::thread::scope(|s| {
         // A child that exits early closes the pipe; its exit status says why.
         s.spawn(move || stdin.write_all(input).ok());
-        child.wait_with_output()
-    })?;
+        let guard = limit.map(|limit| {
+            s.spawn(move || {
+                let expired = finished.recv_timeout(limit).is_err();
+                if expired {
+                    signal("KILL", &format!("-{pid}"));
+                }
+                expired
+            })
+        });
+        let out = child.wait_with_output();
+        let _ = done.send(());
+        (out, guard.is_some_and(|g| g.join().unwrap_or(false)))
+    });
+    let out = out?;
+    if expired {
+        bail!(
+            "{name}: no answer within {} s",
+            limit.unwrap_or_default().as_secs()
+        );
+    }
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         let lines: Vec<_> = err.trim().lines().collect();
@@ -39,6 +96,113 @@ pub fn run(cmd: &mut Command, input: &[u8]) -> Result<String> {
         bail!("{name} failed ({}): {tail}", out.status);
     }
     String::from_utf8(out.stdout).with_context(|| format!("{name} printed invalid UTF-8"))
+}
+
+/// Connect two commands with a pipe. Both must succeed.
+pub fn pipeline(source: &mut Command, sink: &mut Command) -> Result<()> {
+    let mut a = source
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .context("starting the sending side")?;
+    let pipe = a.stdout.take().expect("stdout is piped");
+    let b = sink
+        .stdin(pipe)
+        .spawn()
+        .context("starting the receiving side");
+    let mut b = match b {
+        Ok(b) => b,
+        Err(e) => {
+            let _ = a.kill();
+            let _ = a.wait();
+            return Err(e);
+        }
+    };
+    // The command still holds our copy of the pipe; without this the sender
+    // would not notice that the receiver is gone.
+    sink.stdin(Stdio::null());
+    let received = b.wait()?;
+    if !received.success() {
+        let _ = a.kill();
+    }
+    let sent = a.wait()?;
+    if !received.success() || !sent.success() {
+        bail!("transfer failed (sending: {sent}, receiving: {received})");
+    }
+    Ok(())
+}
+
+/// `target` is a process, or a group with a leading `-`.
+fn signal(name: &str, target: &str) {
+    let _ = Command::new("kill")
+        .args(["-s", name, "--", target])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+/// Terminal settings, to restore if a program is killed while it has the
+/// terminal in raw mode.
+struct Terminal(Option<String>);
+
+impl Terminal {
+    fn save() -> Self {
+        let stty = || {
+            Command::new("stty")
+                .arg("-g")
+                .stdin(Stdio::inherit())
+                .output()
+                .ok()
+        };
+        let out = std::io::stdin().is_terminal().then(stty).flatten();
+        Self(out.and_then(|o| Some(String::from_utf8(o.stdout).ok()?.trim().to_string())))
+    }
+    fn restore(&self) {
+        if let Some(s) = &self.0 {
+            let _ = Command::new("stty").arg(s).status();
+            eprintln!();
+        }
+    }
+}
+
+/// Wait for `child`, and stop it if `peer` stops answering meanwhile.
+fn wait_watching(child: &mut Child, peer: &Remote, sign_of_life: &str) -> Result<ExitStatus> {
+    let terminal = Terminal::save();
+    let (stop, stopped) = std::sync::mpsc::channel::<()>();
+    let dead = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let dead = &dead;
+        s.spawn(move || {
+            let mut missed = 0;
+            while stopped.recv_timeout(HEARTBEAT) == Err(RecvTimeoutError::Timeout) {
+                match run_within(&mut peer.command(sign_of_life), b"", PING) {
+                    Ok(_) => missed = 0,
+                    Err(_) => missed += 1,
+                }
+                if missed >= MISSES {
+                    dead.store(true, Ordering::Relaxed);
+                    return;
+                }
+            }
+        });
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            if dead.load(Ordering::Relaxed) {
+                signal("TERM", &child.id().to_string());
+                std::thread::sleep(Duration::from_secs(3));
+                let _ = child.kill();
+                let _ = child.wait();
+                terminal.restore();
+                return Err(Dropped.into());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        drop(stop);
+        Ok(status)
+    })
 }
 
 /// ssh connections shared for the life of one kyubey invocation.
@@ -107,7 +271,7 @@ impl Session {
                 dest: dest.clone(),
                 control: self.dir.join("%C"),
             };
-            match run(&mut r.command("true"), b"") {
+            match run_within(&mut r.command("true"), b"", PING) {
                 Ok(_) => return Ok(r),
                 Err(e) => last = Some(e),
             }
@@ -162,8 +326,8 @@ impl Remote {
             }
             Self::Ssh { dest, control } => {
                 let mut c = Command::new("ssh");
-                c.args([tty, "-o", "BatchMode=yes", "-o", "ConnectTimeout=6"])
-                    .args(["-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=4"])
+                c.args([tty, "-o", "BatchMode=yes"])
+                    .args(KEEPALIVE)
                     .args(["-o", "ControlMaster=auto", "-o", "ControlPersist=60"])
                     .arg("-o")
                     .arg(format!("ControlPath={}", control.display()))
@@ -176,13 +340,15 @@ impl Remote {
 
     /// Run a POSIX shell script.
     pub fn script(&self, script: &str) -> Result<String> {
-        run(&mut self.command("sh -s"), script.as_bytes())
+        run_within(&mut self.command("sh -s"), script.as_bytes(), ANSWER)
     }
 
-    /// Run a command attached to the terminal, so progress, password prompts
-    /// and Ctrl-C work on the other side too.
-    pub fn interactive(&self, args: &[String]) -> Result<()> {
-        let mut c = match self {
+    pub fn alive(&self) -> bool {
+        matches!(self, Self::Local) || run_within(&mut self.command("true"), b"", PING).is_ok()
+    }
+
+    fn attached(&self, args: &[String]) -> Command {
+        match self {
             Self::Local => {
                 let mut c = Command::new(&args[0]);
                 c.args(&args[1..]);
@@ -196,19 +362,117 @@ impl Remote {
                     if tty { "-t" } else { "-T" },
                 )
             }
-        };
-        let status = c
-            .status()
-            .with_context(|| format!("starting {}", args[0]))?;
+        }
+    }
+
+    fn check(&self, name: &str, status: ExitStatus) -> Result<()> {
+        // ssh's own failures, as opposed to the command's.
+        if matches!(self, Self::Ssh { .. }) && status.code() == Some(255) {
+            return Err(Dropped.into());
+        }
         if !status.success() {
-            bail!("{} failed ({status})", args[0]);
+            bail!("{name} failed ({status})");
         }
         Ok(())
     }
 
+    /// Run a command attached to the terminal, so progress, password prompts
+    /// and Ctrl-C work on the other side too.
+    pub fn interactive(&self, args: &[String]) -> Result<()> {
+        let status = self
+            .attached(args)
+            .status()
+            .with_context(|| format!("starting {}", args[0]))?;
+        self.check(&args[0], status)
+    }
+
+    /// Like `interactive`, for a build that must neither outlive us by much on
+    /// the other side, nor leave us waiting for a host that is gone. Two runs
+    /// with the same `key` keep each other alive, so that reconnecting can pick
+    /// up what the first one is still doing.
+    pub fn leased(&self, key: &str, args: &[String]) -> Result<()> {
+        if matches!(self, Self::Local) {
+            return self.interactive(args);
+        }
+        let mut all = ["sh", "-c", LEASE, "kyubey", key, "2", "10"]
+            .map(String::from)
+            .to_vec();
+        all.extend_from_slice(args);
+        let mut child = self.attached(&all).spawn().context("starting ssh")?;
+        let renew = format!("{LEASE_DIR}; touch -c \"$d/kyubey-lease-{key}\"");
+        let status = wait_watching(&mut child, self, &renew)?;
+        self.check("the build", status)
+    }
+
+    /// Run a local command that depends on `helper`, whose connections are
+    /// not ours to watch: the Nix daemon makes them.
+    pub fn with_helper(helper: &Self, args: &[String]) -> Result<()> {
+        let mut child = Self::Local
+            .attached(args)
+            .spawn()
+            .with_context(|| format!("starting {}", args[0]))?;
+        let status = wait_watching(&mut child, helper, "true")?;
+        Self::Local.check(&args[0], status)
+    }
+
     /// Run a command line (fixed, or built with `shell_quote`) with `input` on stdin.
     pub fn pipe(&self, command: &str, input: &[u8]) -> Result<String> {
-        run(&mut self.command(&format!("{REMOTE_PATH}{command}")), input)
+        run_within(
+            &mut self.command(&format!("{REMOTE_PATH}{command}")),
+            input,
+            ANSWER,
+        )
+    }
+
+    /// For bulk data: a second shared connection, compressed if asked, that
+    /// leaves the first one responsive. Logging in can take seconds, so batches
+    /// must not each do it again. `command` as for `pipe`.
+    pub fn streaming(&self, command: &str, compress: bool) -> Command {
+        let command = format!("{REMOTE_PATH}{command}");
+        match self {
+            Self::Local => self.command(&command),
+            Self::Ssh { dest, control } => {
+                let control = control.with_file_name(if compress { "z%C" } else { "b%C" });
+                let compression = if compress { "yes" } else { "no" };
+                let mut c = Command::new("ssh");
+                c.args(["-T", "-o", "BatchMode=yes"])
+                    .args(KEEPALIVE)
+                    .args(["-o", "ControlMaster=auto", "-o", "ControlPersist=60"])
+                    .arg("-o")
+                    .arg(format!("ControlPath={}", control.display()))
+                    .args(["-o", "RemoteCommand=none", "-o"])
+                    .arg(format!("Compression={compression}"))
+                    .args(["--", dest.as_str(), &command]);
+                c
+            }
+        }
+    }
+
+    /// Seconds for a byte to get there and back.
+    pub fn round_trip(&self) -> Result<f64> {
+        let mut child = self
+            .command("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let mut out = BufReader::new(child.stdout.take().expect("stdout is piped"));
+        let mut stdin = child.stdin.take().expect("stdin is piped");
+        let mut times = Vec::new();
+        for _ in 0..5 {
+            let start = Instant::now();
+            stdin.write_all(b"x\n")?;
+            let mut line = String::new();
+            if out.read_line(&mut line)? == 0 {
+                bail!("no echo");
+            }
+            times.push(start.elapsed().as_secs_f64());
+        }
+        drop(stdin);
+        child.wait()?;
+        // The first one includes starting the command.
+        times.sort_by(f64::total_cmp);
+        Ok(times[1])
     }
 
     /// Bytes per second. Grows the sample so that slow links finish quickly.

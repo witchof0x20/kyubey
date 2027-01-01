@@ -99,6 +99,9 @@ impl StorePath {
     pub fn is_drv(&self) -> bool {
         self.0.ends_with(".drv")
     }
+    pub fn hash(&self) -> &str {
+        &self.0["/nix/store/".len()..][..32]
+    }
     /// The part after the hash.
     pub fn name(&self) -> &str {
         &self.0["/nix/store/".len() + 33..]

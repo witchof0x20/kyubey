@@ -1,6 +1,6 @@
 //! Questions for the local `nix`, and recognizers for its answers.
 use crate::{
-    exec::{Remote, run},
+    exec::{Remote, run, run_within},
     run::shell_quote,
     timings::package,
     types::{CacheUrl, StorePath},
@@ -156,6 +156,26 @@ pub fn fetch_locked(on: &Remote, locked: &Value) -> Result<StorePath> {
     StorePath::try_from(out.trim().to_string())
 }
 
+/// Names, without versions, of everything in the running system.
+pub fn running_packages() -> Result<HashSet<String>> {
+    let out = run(
+        Command::new("nix-store").args(["-qR", "/run/current-system"]),
+        b"",
+    )?;
+    let paths = out
+        .lines()
+        .filter_map(|l| StorePath::try_from(l.to_string()).ok());
+    Ok(paths.map(|p| package(p.name()).to_string()).collect())
+}
+
+/// Whether the public cache answers. Asks it directly, since Nix remembers.
+pub fn online() -> bool {
+    let mut c = Command::new("curl");
+    c.args(["-sf", "-o", "/dev/null", "--max-time", "10"])
+        .arg(format!("{}/nix-cache-info", crate::gather::PUBLIC_CACHE));
+    run(&mut c, b"").is_ok()
+}
+
 /// Hosts that deploy-rs manages in this flake.
 pub fn deploy_nodes(flake_ref: &str) -> Result<BTreeSet<String>> {
     let attr = format!("{flake_ref}#deploy.nodes");
@@ -179,6 +199,33 @@ pub fn closure(drv: &StorePath) -> Result<Vec<StorePath>> {
         .lines()
         .map(|l| StorePath::try_from(l.to_string()))
         .collect()
+}
+
+/// What `paths` need at run time, or to be built for derivations. Every path
+/// comes after the ones it refers to.
+pub fn closure_on(host: &Remote, paths: &[&StorePath]) -> Result<Vec<StorePath>> {
+    let out = host.pipe(
+        "xargs nix-store -qR",
+        join(paths.iter().map(|p| p.as_str())).as_bytes(),
+    )?;
+    let mut seen = HashSet::new();
+    let all = out.lines().map(|l| StorePath::try_from(l.to_string()));
+    all.filter(|p| !p.as_ref().is_ok_and(|p| !seen.insert(p.clone())))
+        .collect()
+}
+
+/// Have a host download paths from its own caches.
+pub fn substitute(host: &Remote, paths: &BTreeSet<StorePath>) -> Result<()> {
+    host.pipe(
+        "xargs nix-store --realise >/dev/null",
+        join(paths).as_bytes(),
+    )
+    .map(drop)
+}
+
+pub fn export_command(paths: &[&StorePath]) -> String {
+    let quoted: Vec<_> = paths.iter().map(|p| shell_quote(p.as_str())).collect();
+    format!("nix-store --export {}", quoted.join(" "))
 }
 
 #[derive(Debug, Deserialize)]
@@ -219,6 +266,7 @@ impl AsRef<str> for StorePath {
 
 /// Nix asks a cache about one path at a time, so split large questions.
 const CACHE_QUERIES: usize = 16;
+const CACHE_ANSWER: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// What a binary cache has, asked from `asker`, since a host may use caches
 /// that only it can reach. In parallel, within ssh's default session limit.
@@ -240,9 +288,10 @@ pub fn cache_infos(
                 s.spawn(move || {
                     let input = join(c);
                     let text = match asker {
-                        Remote::Local => run(
+                        Remote::Local => run_within(
                             nix().args(["path-info", "--json", "--stdin", "--store", url.as_str()]),
                             input.as_bytes(),
+                            CACHE_ANSWER,
                         )?,
                         r => r.pipe(
                             &format!(

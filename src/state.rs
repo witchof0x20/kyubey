@@ -1,5 +1,5 @@
 //! Files kyubey writes, under the XDG data dir. Private to the user.
-use crate::{history::History, hydra::Answers, topology::Topology, trust::TrustDb};
+use crate::{history::History, hydra::Answers, runlog::RunLog, topology::Topology, trust::TrustDb};
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use std::{
@@ -88,8 +88,8 @@ impl Store {
     }
 
     pub fn history(&self) -> Result<History> {
-        match self.read("builds.json")? {
-            Some(t) => serde_json::from_str(&t).context("in builds.json"),
+        match self.read("build-times.json")? {
+            Some(t) => serde_json::from_str(&t).context("in build-times.json"),
             None => Ok(History::default()),
         }
     }
@@ -103,7 +103,19 @@ impl Store {
         self.write("hydra.json", &serde_json::to_string_pretty(a)?)
     }
     pub fn save_history(&self, h: &History) -> Result<()> {
-        self.write("builds.json", &serde_json::to_string(h)?)
+        self.write("build-times.json", &serde_json::to_string(h)?)
+    }
+
+    pub fn log_run(&self, run: &RunLog) -> Result<()> {
+        std::fs::create_dir_all(&self.dir)?;
+        let line = serde_json::to_string(run)? + "\n";
+        std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .mode(0o600)
+            .open(self.dir.join("runs.jsonl"))?
+            .write_all(line.as_bytes())?;
+        Ok(())
     }
 
     pub fn hosts_path(&self) -> Result<Option<PathBuf>> {
