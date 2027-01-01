@@ -15,6 +15,7 @@ fn cand(name: &str) -> Candidate {
         upload_bps: Some(10e6),
         eval_secs: 0.0,
         cores: 16.0,
+        correction: 1.0,
         work: Work {
             heavy_core_secs: 1600.0,
             heavy: 4,
@@ -113,4 +114,15 @@ fn autonomy() {
     );
     assert!(matches!(decide(&unknown, &cfg), Decision::Ask(_)));
     assert!(matches!(decide(&[], &cfg), Decision::Impossible));
+}
+
+#[test]
+fn past_builds_correct_the_estimate() {
+    let slow = Candidate {
+        correction: 3.0,
+        ..cand("slow")
+    };
+    let plans = rank(vec![slow, cand("ok")], &Config::default());
+    assert_eq!(plans[0].candidate.builder.as_str(), "ok");
+    assert_eq!(plans[1].build_secs, 3.0 * plans[0].build_secs);
 }

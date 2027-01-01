@@ -29,3 +29,10 @@ pub fn expected(limit: Option<u32>, probe: &Probe) -> f64 {
     let idle = (f64::from(probe.cpus) * probe.idle_pct / 100.0).max(1.0);
     limit.map_or(idle, |l| idle.min(f64::from(l)))
 }
+
+/// Divide a limit into (jobs, cores per job) without exceeding it.
+pub fn split(limit: u32, heavy: usize) -> (u32, u32) {
+    let most = (limit / 4).max(1);
+    let jobs = u32::try_from(heavy).unwrap_or(most).clamp(1, most);
+    (jobs, (limit / jobs).max(1))
+}

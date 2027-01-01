@@ -1,8 +1,7 @@
 # kyubey
 
 Works out where Nix should build, download and transfer across machines with
-different architectures, links, power and trust. Currently it only plans: it
-never builds, copies or activates anything.
+different architectures, links, power and trust, then does it.
 
 ```
 kyubey init [DIR]            create .kyubey-hosts.toml and gitignore it
@@ -10,11 +9,29 @@ kyubey scan                  measure links between hosts, and our speed to them;
                              saved once per Wi-Fi name or wired gateway
 kyubey hosts                 load, idle cores, power, disk, link speed
 kyubey trust [FLAKE]         choose which hosts may build for a project
-kyubey plan build .#foo      options for a build
-kyubey plan switch [HOST]    options for a system configuration
+kyubey build .#foo           build on the best host, bring the result here
+kyubey switch [HOST]         build on the best host, activate on HOST
+                             (--mode switch|boot|test|dry-activate)
+kyubey plan build .#foo      show the options only
+kyubey plan switch [HOST]
 ```
 
-Times are rough guesses until kyubey records real builds.
+It runs the best plan by itself when that is clear-cut, and asks when plans are
+close, when it would compile on battery, or when it would upload a lot. `--yes`
+and `--on HOST` skip the question. Nothing skips trust.
+
+Times are rough guesses, corrected per host as kyubey records real builds.
+
+Hosts that the flake lists under `deploy.nodes` are activated with deploy-rs,
+others with `nixos-rebuild` on the host itself. Macs cannot be switched yet.
+
+## System-defined builders
+
+kyubey turns off `nix.buildMachines` for the builds it runs, so that only hosts
+trusted for the project get work. If the chosen host cannot build something
+itself (another architecture, say), kyubey passes Nix just the entries of that
+host's own `nix.buildMachines` that can, and only for trusted hosts. Nix cannot
+pass a core limit to such a helper, so hosts with `cores` set are never helpers.
 
 ## Where things live
 
@@ -22,7 +39,7 @@ Times are rough guesses until kyubey records real builds.
 |---|---|
 | Preferences | `~/.config/kyubey/config.toml`, from the home-manager module |
 | Hosts | `.kyubey-hosts.toml`, gitignored; the template documents its fields |
-| Trust, scans | `~/.local/share/kyubey/` |
+| Trust, scans, build times | `~/.local/share/kyubey/` |
 
 Trust is kept outside the project so a cloned repository cannot grant itself
 builders.

@@ -125,7 +125,7 @@ fn config() {
     }
 }
 
-const PROBE: &str = "kyubey-probe=1\nkernel=Linux\ncpus=16\nload=4.35\nidle_pct=62.5\ndisk_free_kb=1000\nbattery=0\nnix.system=x86_64-linux\nnix.extra-platforms=i686-linux\nnix.max-jobs=16\nnix.system-features=kvm big-parallel\nend=1\n";
+const PROBE: &str = "kyubey-probe=1\nkernel=Linux\ncpus=16\nload=4.35\nidle_pct=62.5\ndisk_free_kb=1000\nbattery=0\nnix.system=x86_64-linux\nnix.extra-platforms=i686-linux\nnix.max-jobs=16\nnix.system-features=kvm big-parallel\ntrusted=1\nbuilders=\nend=1\n";
 
 #[test]
 fn probe() {

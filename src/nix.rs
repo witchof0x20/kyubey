@@ -1,6 +1,7 @@
 //! Questions for the local `nix`, and recognizers for its answers.
 use crate::{
     exec::{Remote, run},
+    run::shell_quote,
     types::StorePath,
 };
 use anyhow::{Context, Result, bail};
@@ -11,7 +12,7 @@ use std::{
     process::Command,
 };
 
-fn nix() -> Command {
+pub fn nix() -> Command {
     let mut c = Command::new("nix");
     c.args(["--extra-experimental-features", "nix-command flakes"]);
     c
@@ -21,8 +22,8 @@ pub struct Flake {
     /// Identifies the project for trust.
     pub url: String,
     pub source: StorePath,
-    /// Hashes of locked inputs any host can fetch by itself.
-    pub fetchable: BTreeSet<String>,
+    /// Locked inputs any host can fetch by itself, by content hash.
+    pub fetchable: BTreeMap<String, Value>,
     /// Locked inputs that may need this machine's files or credentials.
     pub private_inputs: usize,
 }
@@ -52,13 +53,13 @@ pub fn flake(flake_ref: &str) -> Result<Flake> {
         .get("nodes")
         .and_then(Value::as_object)
         .context("flake has no locks")?;
-    let mut fetchable = BTreeSet::new();
+    let mut fetchable = BTreeMap::new();
     let mut private_inputs = 0;
     for locked in nodes.values().filter_map(|n| n.get("locked")) {
         let get = |k: &str| locked.get(k).and_then(Value::as_str);
         match (get("type"), get("narHash")) {
             (Some("github" | "gitlab" | "sourcehut" | "tarball"), Some(h)) => {
-                fetchable.insert(h.to_string());
+                fetchable.insert(h.to_string(), locked.clone());
             }
             _ => private_inputs += 1,
         }
@@ -71,27 +72,86 @@ pub fn flake(flake_ref: &str) -> Result<Flake> {
     })
 }
 
-/// Evaluate an installable to its derivation, without building.
-pub fn eval(installable: &str) -> Result<StorePath> {
-    let out = run(
-        nix().args([
-            "path-info",
-            "--derivation",
-            "--no-write-lock-file",
-            "--",
-            installable,
-        ]),
-        b"",
+impl Flake {
+    /// A flake in a subdirectory keeps its `dir` when referred to by store path.
+    fn dir(&self) -> Option<&str> {
+        let (_, query) = self.url.split_once('?')?;
+        query.split('&').find_map(|p| p.strip_prefix("dir="))
+    }
+    pub fn dir_query(&self) -> String {
+        self.dir().map(|d| format!("?dir={d}")).unwrap_or_default()
+    }
+}
+
+/// A derivation and the outputs that were asked for.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Target {
+    pub drv_path: StorePath,
+    pub outputs: BTreeMap<String, StorePath>,
+}
+
+/// Evaluate an installable without building it.
+pub fn eval(on: &Remote, installable: &str) -> Result<Target> {
+    let args = ["build", "--dry-run", "--json", "--no-write-lock-file", "--"];
+    let text = match on {
+        Remote::Local => run(nix().args(args).arg(installable), b"")?,
+        r => r.pipe(
+            &format!(
+                "{REMOTE_NIX} {} {}",
+                args.join(" "),
+                shell_quote(installable)
+            ),
+            b"",
+        )?,
+    };
+    let list: Vec<Target> = serde_json::from_str(&text).context("parsing evaluation result")?;
+    let n = list.len();
+    let Ok([t]) = <[Target; 1]>::try_from(list) else {
+        bail!("expected one derivation, got {n}");
+    };
+    let name_ok = |n: &String| {
+        n.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"+-._?=".contains(&b))
+    };
+    if !t.drv_path.is_drv() || t.outputs.is_empty() || !t.outputs.keys().all(name_ok) {
+        bail!("{installable} is not a derivation");
+    }
+    Ok(t)
+}
+
+const REMOTE_NIX: &str = "nix --extra-experimental-features 'nix-command flakes'";
+
+/// Have a host download a locked flake input; returns where it ended up.
+pub fn fetch_locked(on: &Remote, locked: &Value) -> Result<StorePath> {
+    let json = locked
+        .to_string()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace("${", "\\${");
+    let expr = format!("(builtins.fetchTree (builtins.fromJSON \"{json}\")).outPath");
+    let out = on.pipe(
+        &format!("{REMOTE_NIX} eval --raw --file -"),
+        expr.as_bytes(),
     )?;
-    match out.lines().collect::<Vec<_>>()[..] {
-        [one] => {
-            let p = StorePath::try_from(one.to_string())?;
-            if !p.is_drv() {
-                bail!("{installable} is not a derivation");
-            }
-            Ok(p)
-        }
-        ref v => bail!("expected one derivation, got {}", v.len()),
+    StorePath::try_from(out.trim().to_string())
+}
+
+/// Hosts that deploy-rs manages in this flake.
+pub fn deploy_nodes(flake_ref: &str) -> Result<BTreeSet<String>> {
+    let attr = format!("{flake_ref}#deploy.nodes");
+    let args = [
+        "eval",
+        "--json",
+        "--no-write-lock-file",
+        "--apply",
+        "builtins.attrNames",
+        "--",
+    ];
+    match run(nix().args(args).arg(&attr), b"") {
+        Ok(t) => Ok(serde_json::from_str(&t)?),
+        Err(e) if format!("{e:#}").contains("does not provide attribute") => Ok(BTreeSet::new()),
+        Err(e) => Err(e).context("looking for deploy-rs nodes"),
     }
 }
 

@@ -2,7 +2,8 @@
 use crate::{
     drv::Drv,
     exec::Remote,
-    nix::{self, Flake, PathInfo},
+    machines::Req,
+    nix::{self, Flake, PathInfo, Target},
     plan::{BIG_PARALLEL_CORE_SECS, HEAVY_CORE_SECS, Work},
     probe::Probe,
     types::StorePath,
@@ -14,6 +15,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 pub struct Closure(BTreeMap<StorePath, PathInfo>);
 
 impl Closure {
+    pub fn infos(&self) -> impl Iterator<Item = &PathInfo> {
+        self.0.values()
+    }
+
     pub fn load(root: &StorePath) -> Result<Self> {
         Ok(Self(nix::path_infos(&nix::closure(root)?, None)?))
     }
@@ -36,7 +41,8 @@ impl Graph {
     /// Walks one dependency level at a time, so each level costs one batched
     /// query per host and cache. Only follows what some host lacks: walking as
     /// if nothing were present would descend into the whole bootstrap chain.
-    pub fn load(root: &StorePath, hosts: &[&Remote]) -> Result<Self> {
+    pub fn load(target: &Target, hosts: &[&Remote]) -> Result<Self> {
+        let root = &target.drv_path;
         let caches = nix::substituters()?;
         let mut g = Self {
             root: root.clone(),
@@ -48,7 +54,7 @@ impl Graph {
         let mut seen: HashSet<(StorePath, String)> = HashSet::new();
         let mut parsed: HashMap<StorePath, Drv> = HashMap::new();
         let first = read_drv(root)?;
-        let mut level: Vec<_> = first
+        let mut level: Vec<_> = target
             .outputs
             .keys()
             .map(|o| (root.clone(), o.clone()))
@@ -148,8 +154,8 @@ pub struct Need {
     pub self_fetch: u64,
     /// The flake's own source.
     pub source_upload: u64,
-    /// Reasons this host cannot do the build.
-    pub blockers: BTreeSet<String>,
+    /// What this host cannot build itself.
+    pub beyond: BTreeSet<Req>,
 }
 
 impl Need {
@@ -162,7 +168,7 @@ impl Need {
         let mut n = Self::default();
 
         for i in closure.0.values().filter(|i| missing.contains(&i.path)) {
-            if !i.path.is_drv() && flake.fetchable.contains(&i.nar_hash) {
+            if !i.path.is_drv() && flake.fetchable.contains_key(&i.nar_hash) {
                 n.self_fetch += i.nar_size;
             } else {
                 n.drv_upload += i.nar_size;
@@ -212,14 +218,14 @@ impl Need {
     }
 
     fn add(&mut self, path: &StorePath, drv: &Drv, probe: &Probe) {
-        if !probe.supports_system(&drv.system) {
-            self.blockers.insert(format!("cannot build {}", drv.system));
-        }
         let features = drv.features();
-        for f in &features {
-            if !probe.features.contains(*f) {
-                self.blockers.insert(format!("lacks feature {f}"));
-            }
+        if !probe.supports_system(&drv.system)
+            || features.iter().any(|f| !probe.features.contains(*f))
+        {
+            self.beyond.insert(Req {
+                system: drv.system.clone(),
+                features: features.iter().map(|f| f.to_string()).collect(),
+            });
         }
         if drv.is_trivial() || drv.is_fixed_output() {
             self.work.trivial += 1;

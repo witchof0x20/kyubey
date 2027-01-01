@@ -1,5 +1,5 @@
 //! Files kyubey writes, under the XDG data dir. Private to the user.
-use crate::{topology::Topology, trust::TrustDb};
+use crate::{history::History, topology::Topology, trust::TrustDb};
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use std::{
@@ -77,6 +77,16 @@ impl Store {
     }
     pub fn save_topology(&self, t: &Topology) -> Result<()> {
         self.write("topology.json", &serde_json::to_string_pretty(t)?)
+    }
+
+    pub fn history(&self) -> Result<History> {
+        match self.read("builds.json")? {
+            Some(t) => serde_json::from_str(&t).context("in builds.json"),
+            None => Ok(History::default()),
+        }
+    }
+    pub fn save_history(&self, h: &History) -> Result<()> {
+        self.write("builds.json", &serde_json::to_string(h)?)
     }
 
     pub fn hosts_path(&self) -> Result<Option<PathBuf>> {

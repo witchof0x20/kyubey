@@ -31,6 +31,10 @@ echo "disk_free_kb=$(df -Pk /nix/store | awk 'NR==2{print $4}')"
 echo "battery=$bat"
 n() { nix --extra-experimental-features nix-command "$@" 2>/dev/null; }
 { n config show || n show-config; } | sed -nE 's/^(system|extra-platforms|max-jobs|system-features) = ?/nix.\1=/p'
+echo "trusted=$({ nix --extra-experimental-features nix-command store ping 2>&1; } | grep -q '^Trusted: 1' && echo 1 || echo 0)"
+b=$({ n config show || n show-config; } | sed -nE 's/^builders = ?//p')
+case "$b" in @*) b=$(sed 's/#.*//' "${b#@}" 2>/dev/null | tr '\n' ';') ;; esac
+echo "builders=$b"
 echo end=1
 "#;
 
@@ -46,6 +50,10 @@ pub struct Probe {
     pub extra_platforms: BTreeSet<String>,
     pub max_jobs: u32,
     pub features: BTreeSet<String>,
+    /// Whether our user may override that host's Nix settings.
+    pub trusted_user: bool,
+    /// Builders from that host's own Nix configuration.
+    pub builders: String,
 }
 
 impl Probe {
@@ -77,15 +85,13 @@ impl Probe {
             load: num("load", take("load")?)?,
             idle_pct: num("idle_pct", take("idle_pct")?)?,
             disk_free_kb: num("disk_free_kb", take("disk_free_kb")?)?,
-            on_battery: match take("battery")? {
-                "0" => false,
-                "1" => true,
-                v => bail!("battery={v:?}"),
-            },
+            on_battery: flag("battery", take("battery")?)?,
             system: take("nix.system")?.into(),
             extra_platforms: words(take("nix.extra-platforms")?),
             max_jobs: num("max-jobs", take("nix.max-jobs")?)?,
             features: words(take("nix.system-features")?),
+            trusted_user: flag("trusted", take("trusted")?)?,
+            builders: take("builders")?.into(),
         };
         if let Some(k) = body.keys().next() {
             bail!("unexpected probe field {k:?}");
@@ -105,4 +111,12 @@ fn num<T: FromStr>(k: &str, v: &str) -> Result<T> {
     v.parse()
         .ok()
         .with_context(|| format!("probe field {k} is not a valid number: {v:?}"))
+}
+
+fn flag(k: &str, v: &str) -> Result<bool> {
+    match v {
+        "0" => Ok(false),
+        "1" => Ok(true),
+        _ => bail!("probe field {k} is not a flag: {v:?}"),
+    }
 }

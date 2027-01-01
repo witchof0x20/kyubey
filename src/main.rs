@@ -3,12 +3,14 @@ use clap::{Parser, Subcommand};
 use kyubey::{
     config::Config,
     cores,
-    exec::{Remote, Session},
+    exec::{Remote, Session, endpoint},
     gather::{Closure, Graph, Need},
-    hosts::{self, HostsFile, Kind},
-    nix,
-    plan::{self, Candidate, Decision},
+    hosts::{self, Cores, HostsFile, Kind},
+    machines::{self, Machine},
+    nix::{self, Flake, Target},
+    plan::{self, Candidate, Decision, Plan},
     probe::{self, Probe},
+    run::{self, Mode},
     state::{self, Network, Store},
     topology::{self, Link, Scan},
     trust::{TrustDb, parse_selection},
@@ -68,8 +70,39 @@ enum Cmd {
         #[command(subcommand)]
         what: What,
     },
+    /// Build on the best host and bring the result here.
+    Build {
+        #[arg(default_value = ".")]
+        installable: String,
+        /// Do not create a `result` link.
+        #[arg(long)]
+        no_link: bool,
+        #[command(flatten)]
+        opts: RunOpts,
+    },
+    /// Build a system on the best host, then activate it where it belongs.
+    Switch {
+        /// This machine by default.
+        host: Option<HostArg>,
+        #[arg(long, default_value = ".")]
+        flake: String,
+        #[arg(long, value_enum, default_value = "switch")]
+        mode: Mode,
+        #[command(flatten)]
+        opts: RunOpts,
+    },
     /// Print the effective configuration.
     Config,
+}
+
+#[derive(clap::Args)]
+struct RunOpts {
+    /// Build on this host. It must still be trusted.
+    #[arg(long)]
+    on: Option<HostArg>,
+    /// Run the best plan without asking. Trust still applies.
+    #[arg(long, short)]
+    yes: bool,
 }
 
 #[derive(Subcommand)]
@@ -137,7 +170,47 @@ fn main() -> Result<()> {
             print_trust(&url, &db);
             Ok(())
         }
-        Cmd::Plan { on, what } => make_plan(&load_hosts()?, &store, &cfg, on.map(|h| h.0), what),
+        Cmd::Plan { on, what } => {
+            let p = prepare(&load_hosts()?, &store, &cfg, on.map(|h| h.0), &what)?;
+            p.show();
+            match plan::decide(&p.plans, &cfg) {
+                Decision::Run => println!(
+                    "
+Plan 1 clearly wins; kyubey would run it without asking."
+                ),
+                Decision::Ask(why) => println!(
+                    "
+kyubey would ask first: {}.",
+                    why.join("; ")
+                ),
+                Decision::Impossible => bail!("no usable builder"),
+            }
+            Ok(())
+        }
+        Cmd::Build {
+            installable,
+            no_link,
+            opts,
+        } => {
+            let hosts = load_hosts()?;
+            build(&hosts, &store, &cfg, opts, installable, no_link)
+        }
+        Cmd::Switch {
+            host,
+            flake,
+            mode,
+            opts,
+        } => {
+            let hosts = load_hosts()?;
+            switch(
+                &hosts,
+                &store,
+                &cfg,
+                opts,
+                What::Switch { host, flake },
+                mode,
+            )
+        }
         Cmd::Config => {
             print!("{}", toml::to_string(&cfg)?);
             Ok(())
@@ -338,12 +411,7 @@ fn ask_trust(url: &str, hosts: &HostsFile, local: &HostName) -> Result<BTreeSet<
         println!("  {}) {n}", i + 1);
     }
     loop {
-        print!("Numbers separated by commas, \"all\" or \"none\": ");
-        std::io::stdout().flush()?;
-        let mut line = String::new();
-        if std::io::stdin().read_line(&mut line)? == 0 {
-            bail!("no answer");
-        }
+        let line = ask("Numbers separated by commas, \"all\" or \"none\": ")?;
         match parse_selection(&line, names.len()) {
             Ok(v) => return Ok(v.into_iter().map(|i| names[i].clone()).collect()),
             Err(e) => println!("{e}"),
@@ -366,33 +434,57 @@ fn print_trust(url: &str, db: &TrustDb) {
     println!("{url}: {list}");
 }
 
-fn make_plan(
+struct Detail {
+    need: Need,
+    limit: Option<u32>,
+    helpers: Vec<(HostName, Machine)>,
+}
+
+/// Everything known after planning, and the connections to act on it.
+struct Prepared {
+    session: Session,
+    local: HostName,
+    destination: HostName,
+    flake_ref: String,
+    installable: String,
+    flake: Flake,
+    target: Target,
+    closure: Closure,
+    plans: Vec<Plan>,
+    details: BTreeMap<HostName, Detail>,
+    remotes: BTreeMap<HostName, Remote>,
+    links: BTreeMap<HostName, BTreeMap<HostName, Link>>,
+    ruled_out: Vec<(HostName, String)>,
+    untrusted: Vec<HostName>,
+}
+
+fn prepare(
     hosts: &HostsFile,
     store: &Store,
     cfg: &Config,
     on: Option<HostName>,
-    what: What,
-) -> Result<()> {
+    what: &What,
+) -> Result<Prepared> {
     let session = Session::new()?;
     let local = session.local_name().clone();
-    let (flake_ref, installable, target) = match what {
+    let (flake_ref, installable, destination) = match what {
         What::Build { installable } => {
             let flake = installable.split('#').next().unwrap_or(".").to_string();
             (
                 if flake.is_empty() { ".".into() } else { flake },
-                installable,
+                installable.clone(),
                 local.clone(),
             )
         }
         What::Switch { host, flake } => {
-            let host = host.map_or_else(|| local.clone(), |h| h.0);
+            let host = host.as_ref().map_or_else(|| local.clone(), |h| h.0.clone());
             let set = match hosts.hosts.get(&host).map(|h| h.kind).unwrap_or_default() {
                 Kind::Nixos => "nixosConfigurations",
                 Kind::Darwin => "darwinConfigurations",
                 Kind::Builder => bail!("{host} is only a builder, not a switch target"),
             };
             let attr = format!("{flake}#{set}.\"{host}\".config.system.build.toplevel");
-            (flake, attr, host)
+            (flake.clone(), attr, host)
         }
     };
     let flake = nix::flake(&flake_ref)?;
@@ -417,7 +509,7 @@ fn make_plan(
         hosts: hosts
             .hosts
             .iter()
-            .filter(|(n, _)| trusted.contains(n) && on.as_ref().is_none_or(|o| o == *n))
+            .filter(|(n, _)| trusted.contains(n))
             .map(|(n, h)| (n.clone(), h.clone()))
             .collect(),
     };
@@ -426,29 +518,49 @@ fn make_plan(
     let (probes, evaluated) = std::thread::scope(|s| {
         let probes = s.spawn(|| probe_all(&session, &usable));
         let start = Instant::now();
-        let root = nix::eval(&installable).map(|r| (r, start.elapsed().as_secs_f64()));
+        let root =
+            nix::eval(&Remote::Local, &installable).map(|r| (r, start.elapsed().as_secs_f64()));
         (probes.join().expect("probe panicked"), root)
     });
-    let (root, eval_secs) = evaluated?;
+    let (target, eval_secs) = evaluated?;
     eprintln!("comparing stores ...");
 
     let scan = store.topology()?.adopt(&Network::current()).cloned();
     let mut ruled_out: Vec<(HostName, String)> = Vec::new();
     let mut ready = Vec::new();
     for (n, r) in probes {
-        if on.as_ref().is_some_and(|o| *o != n) {
-            continue;
-        }
         match r {
             Ok((r, p)) => ready.push((n, r, p)),
             Err(e) => ruled_out.push((n, format!("unreachable: {}", last_line(&e)))),
         }
     }
+    // A second machine can only help through an entry in the builder's own Nix
+    // configuration, which is where its keys are. Nix cannot pass a core limit
+    // along to it, so hosts with one are left out.
+    let helper_hosts: Vec<(HostName, BTreeSet<String>)> = ready
+        .iter()
+        .filter_map(|(n, _, _)| Some((n, hosts.hosts.get(n)?)))
+        .filter(|(_, h)| h.cores == Cores::Nix)
+        .map(|(n, h)| {
+            let addresses = h
+                .ssh
+                .iter()
+                .filter_map(|d| endpoint(d).ok())
+                .filter(|e| !e.jumped);
+            let names = h.ssh.iter().map(|d| d.as_str().to_string());
+            (
+                n.clone(),
+                names.chain(addresses.map(|e| e.address.into())).collect(),
+            )
+        })
+        .collect();
+    // Comparing stores with every host is the slow part; skip those --on rules out.
+    ready.retain(|(n, _, _)| on.as_ref().is_none_or(|o| o == n));
     let remotes: Vec<&Remote> = ready.iter().map(|(_, r, _)| r).collect();
     let (graph, transfers) = std::thread::scope(|s| {
-        let graph = s.spawn(|| Graph::load(&root, &remotes));
-        let transfers = Closure::load(&root).map(|closure| {
-            std::thread::scope(|t| {
+        let graph = s.spawn(|| Graph::load(&target, &remotes));
+        let transfers = Closure::load(&target.drv_path).map(|closure| {
+            let needs = std::thread::scope(|t| {
                 let jobs: Vec<_> = remotes
                     .iter()
                     .map(|r| t.spawn(|| Need::transfer(r, &closure, &flake)))
@@ -456,12 +568,14 @@ fn make_plan(
                 jobs.into_iter()
                     .map(|j| j.join().expect("store comparison panicked"))
                     .collect::<Vec<_>>()
-            })
+            });
+            (closure, needs)
         });
         (graph.join().expect("graph walk panicked"), transfers)
     });
     let graph = graph?;
-    let needs = transfers?
+    let (closure, transfers) = transfers?;
+    let needs = transfers
         .into_iter()
         .zip(&ready)
         .enumerate()
@@ -472,7 +586,12 @@ fn make_plan(
         });
 
     let mut candidates = Vec::new();
-    let mut details: BTreeMap<HostName, (Need, Option<u32>)> = BTreeMap::new();
+    let mut details = BTreeMap::new();
+    let history = store.history()?;
+    // Evaluating elsewhere can give a system that differs in its revision
+    // metadata, which deploy-rs would then build again.
+    let deployed = matches!(what, What::Switch { .. })
+        && nix::deploy_nodes(&flake_ref)?.contains(destination.as_str());
     for ((n, _, p), need) in ready.iter().zip(needs) {
         let need = match need {
             Ok(x) => x,
@@ -484,11 +603,25 @@ fn make_plan(
                 continue;
             }
         };
-        if !need.blockers.is_empty() {
-            let why: Vec<_> = need.blockers.iter().map(String::as_str).collect();
-            ruled_out.push((n.clone(), why.join(", ")));
+        if !p.trusted_user && !p.builders.is_empty() {
+            let why = "your user there may not turn off its system builders";
+            ruled_out.push((n.clone(), why.into()));
             continue;
         }
+        let entries: Vec<_> = machines::parse_list(&p.builders)
+            .into_iter()
+            .filter_map(|m| {
+                let (h, _) = helper_hosts.iter().find(|(_, a)| a.contains(&m.host))?;
+                (h != n).then(|| (h.clone(), m))
+            })
+            .collect();
+        let helpers = match machines::choose(&need.beyond, &entries) {
+            Ok(h) => h,
+            Err(why) => {
+                ruled_out.push((n.clone(), why.join(", ")));
+                continue;
+            }
+        };
         let is_local = *n == local;
         let limit = cores::limit(hosts.hosts.get(n), p);
         let base = Candidate {
@@ -504,8 +637,9 @@ fn make_plan(
             eval_secs: 0.0, // already evaluated here
             cores: cores::expected(limit, p),
             work: need.work.clone(),
+            correction: history.correction(n),
         };
-        if !is_local {
+        if !is_local && !deployed {
             candidates.push(Candidate {
                 remote_eval: true,
                 upload_bytes: need.source_upload,
@@ -514,92 +648,318 @@ fn make_plan(
             });
         }
         candidates.push(base);
-        details.insert(n.clone(), (need, limit));
+        details.insert(
+            n.clone(),
+            Detail {
+                need,
+                limit,
+                helpers,
+            },
+        );
     }
 
-    let plans = plan::rank(candidates, cfg);
-    println!("\n{installable}\n");
-    for (i, p) in plans.iter().take(4).enumerate() {
-        let c = &p.candidate;
-        let (need, limit) = &details[&c.builder];
-        let how = match (c.local, c.remote_eval) {
-            (true, _) => "",
-            (_, true) => ", sending the flake and evaluating there",
-            (_, false) => ", sending derivations",
-        };
-        println!(
-            "{}) build on {}{how}   ~{} (rough)",
-            i + 1,
-            c.builder,
-            duration(p.secs())
-        );
-        println!(
-            "     build   {} to compile, {} small{}",
-            need.work.heavy,
-            need.work.trivial,
-            names(&need.heavy)
-        );
-        let cores = limit.map_or("host's nix.conf decides".into(), |l| {
-            format!("limited to {l}")
-        });
-        println!("     cores   {cores}, about {:.0} idle now", c.cores);
-        if !c.local {
-            println!(
-                "     upload  {} ({})",
-                bytes(c.upload_bytes),
-                duration(p.upload_secs)
-            );
-        }
-        let inputs = match (c.local, c.remote_eval) {
-            (true, _) => String::new(),
-            (_, true) => ", plus any flake inputs it lacks".into(),
-            (_, false) => format!(", {} of locked inputs", bytes(need.self_fetch)),
-        };
-        println!(
-            "     fetch   at least {} from caches{inputs}",
-            bytes(need.fetch_bytes)
-        );
-        if c.remote_eval && flake.private_inputs > 0 {
-            println!(
-                "     note    {} inputs may need files or credentials {} lacks",
-                flake.private_inputs, c.builder
-            );
-        }
-        if c.builder != target {
-            let link = scan
-                .as_ref()
-                .and_then(|s| s.links.get(&c.builder)?.get(&target))
-                .copied();
-            let route = match link {
-                _ if c.local => format!("{local} -> {target}"),
-                _ if target == local => format!("{} -> {local}", c.builder),
-                Some(Link::Direct) => {
-                    format!("{} -> {target}, they can reach each other", c.builder)
-                }
-                _ => format!("{} -> {local} -> {target}, no known direct link", c.builder),
-            };
-            println!("     result  {route}");
-        }
-        println!();
-    }
-    for (n, why) in &ruled_out {
-        println!("not {n}: {why}");
-    }
-    let skipped: Vec<_> = hosts
+    let remotes = ready.into_iter().map(|(n, r, _)| (n, r)).collect();
+    let untrusted = hosts
         .hosts
         .keys()
         .filter(|n| **n != local && !trusted.contains(n))
-        .map(HostName::as_str)
+        .cloned()
         .collect();
-    if !skipped.is_empty() {
-        println!("not trusted for this project: {}", skipped.join(", "));
+    Ok(Prepared {
+        plans: plan::rank(candidates, cfg),
+        links: scan.map(|s| s.links).unwrap_or_default(),
+        session,
+        local,
+        destination,
+        flake_ref,
+        installable,
+        flake,
+        target,
+        closure,
+        details,
+        remotes,
+        ruled_out,
+        untrusted,
+    })
+}
+
+const SHOWN: usize = 4;
+
+impl Prepared {
+    fn show(&self) {
+        println!("\n{}\n", self.installable);
+        for (i, p) in self.plans.iter().take(SHOWN).enumerate() {
+            let c = &p.candidate;
+            let Detail {
+                need,
+                limit,
+                helpers,
+            } = &self.details[&c.builder];
+            let how = match (c.local, c.remote_eval) {
+                (true, _) => "",
+                (_, true) => ", sending the flake and evaluating there",
+                (_, false) => ", sending derivations",
+            };
+            println!(
+                "{}) build on {}{how}   ~{} (rough)",
+                i + 1,
+                c.builder,
+                duration(p.secs())
+            );
+            println!(
+                "     build   {} to compile, {} small{}",
+                need.work.heavy,
+                need.work.trivial,
+                names(&need.heavy)
+            );
+            let cores = limit.map_or("host's nix.conf decides".into(), |l| {
+                format!("limited to {l}")
+            });
+            println!("     cores   {cores}, about {:.0} idle now", c.cores);
+            if !helpers.is_empty() {
+                let names: Vec<_> = helpers.iter().map(|h| h.0.as_str()).collect();
+                let reqs: Vec<_> = need.beyond.iter().map(|r| r.to_string()).collect();
+                println!("     helper  {} for {}", names.join(", "), reqs.join("; "));
+            }
+            if !c.local {
+                println!(
+                    "     upload  {} ({})",
+                    bytes(c.upload_bytes),
+                    duration(p.upload_secs)
+                );
+            }
+            let inputs = match (c.local, c.remote_eval) {
+                (true, _) => String::new(),
+                (_, true) => ", plus any flake inputs it lacks".into(),
+                (_, false) => format!(", {} of locked inputs", bytes(need.self_fetch)),
+            };
+            println!(
+                "     fetch   at least {} from caches{inputs}",
+                bytes(need.fetch_bytes)
+            );
+            if c.remote_eval && self.flake.private_inputs > 0 {
+                println!(
+                    "     note    {} inputs may need files or credentials {} lacks",
+                    self.flake.private_inputs, c.builder
+                );
+            }
+            if c.builder != self.destination {
+                let (local, to) = (&self.local, &self.destination);
+                if c.local || to == local {
+                    println!("     result  {} -> {to}", c.builder);
+                } else {
+                    let direct =
+                        self.links.get(&c.builder).and_then(|l| l.get(to)) == Some(&Link::Direct);
+                    let note = if direct {
+                        " (a direct copy is possible but not supported yet)"
+                    } else {
+                        ""
+                    };
+                    println!("     result  {} -> {local} -> {to}{note}", c.builder);
+                }
+            }
+            println!();
+        }
+        for (n, why) in &self.ruled_out {
+            println!("not {n}: {why}");
+        }
+        if !self.untrusted.is_empty() {
+            let v: Vec<_> = self.untrusted.iter().map(HostName::as_str).collect();
+            println!("not trusted for this project: {}", v.join(", "));
+        }
     }
-    match plan::decide(&plans, cfg) {
-        Decision::Run => println!("\nPlan 1 clearly wins; kyubey would run it without asking."),
-        Decision::Ask(why) => println!("\nkyubey would ask first: {}.", why.join("; ")),
-        Decision::Impossible => bail!("no usable builder"),
+
+    /// Settle on a plan, asking when it is not clear-cut.
+    fn pick(&self, cfg: &Config, opts: &RunOpts) -> Result<&Plan> {
+        let why = match plan::decide(&self.plans, cfg) {
+            Decision::Impossible => {
+                self.show();
+                bail!("no usable builder");
+            }
+            Decision::Ask(why) if !opts.yes && opts.on.is_none() => why,
+            _ => return Ok(&self.plans[0]),
+        };
+        self.show();
+        println!("\nAsking because: {}.", why.join("; "));
+        if !std::io::stdin().is_terminal() {
+            bail!("not running without an answer; pass --yes or --on HOST");
+        }
+        let count = self.plans.len().min(SHOWN);
+        loop {
+            let line = ask(&format!("Run which plan? [1-{count}, or q]: "))?;
+            match line.trim() {
+                "q" => bail!("nothing was run"),
+                l => match l.parse::<usize>() {
+                    Ok(i) if (1..=count).contains(&i) => return Ok(&self.plans[i - 1]),
+                    _ => println!("please answer 1-{count} or q"),
+                },
+            }
+        }
+    }
+
+    /// Build according to `plan`; returns where the result is and what it is.
+    fn build(&self, plan: &Plan, store: &Store) -> Result<(&Remote, Target)> {
+        let c = &plan.candidate;
+        let remote = &self.remotes[&c.builder];
+        let detail = &self.details[&c.builder];
+        let compress = slow(c.upload_bps);
+        let mut target = self.target.clone();
+        let mut sent = c.local;
+        if c.remote_eval {
+            let attr = self
+                .installable
+                .find('#')
+                .map_or("", |i| &self.installable[i..]);
+            match run::eval_remotely(remote, &self.flake, attr, compress) {
+                Ok(t) => {
+                    if t.outputs != target.outputs {
+                        eprintln!(
+                            "note: evaluating from a plain copy drops the git revision, so the result's path differs"
+                        );
+                    }
+                    target = t;
+                    sent = true;
+                }
+                Err(e) => eprintln!(
+                    "{} could not evaluate it, sending derivations instead: {e:#}",
+                    c.builder
+                ),
+            }
+        }
+        if !sent {
+            run::send_derivation(
+                remote,
+                &target.drv_path,
+                &self.closure,
+                &self.flake,
+                compress,
+            )?;
+        }
+        let limit = detail
+            .limit
+            .map(|l| cores::split(l, detail.need.work.heavy));
+        let helpers: Vec<_> = detail.helpers.iter().map(|h| h.1.line.clone()).collect();
+        let args = run::build_args(
+            &target.drv_path,
+            target.outputs.keys().map(String::as_str),
+            limit,
+            &helpers,
+        );
+        eprintln!("building on {} ...", c.builder);
+        let start = Instant::now();
+        remote.interactive(&args)?;
+        if c.work.heavy > 0 {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+            let mut h = store.history()?;
+            h.record(
+                c.builder.clone(),
+                c.guessed_build_secs(),
+                start.elapsed().as_secs_f64(),
+                now,
+            );
+            store.save_history(&h)?;
+        }
+        Ok((remote, target))
+    }
+}
+
+/// Compression costs more than it saves on a fast link.
+fn slow(bps: Option<f64>) -> bool {
+    bps.is_none_or(|b| b < 10e6)
+}
+
+fn build(
+    hosts: &HostsFile,
+    store: &Store,
+    cfg: &Config,
+    opts: RunOpts,
+    installable: String,
+    no_link: bool,
+) -> Result<()> {
+    let on = opts.on.as_ref().map(|h| h.0.clone());
+    let p = prepare(hosts, store, cfg, on, &What::Build { installable })?;
+    let plan = p.pick(cfg, &opts)?;
+    let (from, target) = p.build(plan, store)?;
+    let outs: Vec<_> = target.outputs.values().collect();
+    run::deliver(from, &Remote::Local, &outs, slow(plan.candidate.upload_bps))?;
+    if !no_link {
+        let mut args: Vec<String> = [
+            "nix",
+            "--extra-experimental-features",
+            "nix-command",
+            "build",
+        ]
+        .map(String::from)
+        .into();
+        args.extend(outs.iter().map(|o| o.as_str().to_string()));
+        Remote::Local.interactive(&args)?;
+    }
+    for o in outs {
+        println!("{o}");
     }
     Ok(())
+}
+
+fn switch(
+    hosts: &HostsFile,
+    store: &Store,
+    cfg: &Config,
+    opts: RunOpts,
+    what: What,
+    mode: Mode,
+) -> Result<()> {
+    if let What::Switch { host: Some(h), .. } = &what
+        && hosts
+            .hosts
+            .get(&h.0)
+            .is_some_and(|h| h.kind == Kind::Darwin)
+    {
+        bail!("switching a Mac is not supported yet");
+    }
+    let on = opts.on.as_ref().map(|h| h.0.clone());
+    let p = prepare(hosts, store, cfg, on, &what)?;
+    // Find out now, not after a long build, whether the target is there.
+    let to = if p.destination == p.local {
+        Remote::Local
+    } else {
+        let h = hosts
+            .hosts
+            .get(&p.destination)
+            .context("that host is not in the hosts file")?;
+        p.session
+            .connect(&h.ssh)
+            .with_context(|| format!("connecting to {}", p.destination))?
+    };
+    let as_root = run::is_root(&to)?;
+    let deployed = nix::deploy_nodes(&p.flake_ref)?.contains(p.destination.as_str());
+
+    let plan = p.pick(cfg, &opts)?;
+    let compress = slow(plan.candidate.upload_bps);
+    let (from, target) = p.build(plan, store)?;
+    let outs: Vec<_> = target.outputs.values().collect();
+    run::deliver(from, &to, &outs, compress)?;
+    let system = target
+        .outputs
+        .get("out")
+        .context("the system has no \"out\" output")?;
+    eprintln!("activating on {} ...", p.destination);
+    if deployed {
+        // deploy-rs may copy the derivations itself; this avoids it uploading inputs.
+        run::send_derivation(&to, &target.drv_path, &p.closure, &p.flake, compress)?;
+        Remote::Local.interactive(&run::deploy(&p.flake_ref, p.destination.as_str(), mode))
+    } else {
+        to.interactive(&run::activation(system, mode, as_root))
+    }
+}
+
+fn ask(question: &str) -> Result<String> {
+    print!("{question}");
+    std::io::stdout().flush()?;
+    let mut line = String::new();
+    if std::io::stdin().read_line(&mut line)? == 0 {
+        bail!("no answer");
+    }
+    Ok(line)
 }
 
 fn names(v: &[String]) -> String {

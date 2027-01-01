@@ -1,12 +1,13 @@
 //! Running things here and over ssh.
 use crate::{
     hosts::HostsFile,
+    run::shell_quote,
     types::{Address, HostName, SshDest},
 };
 use anyhow::{Context, Result, bail};
 use std::{
     collections::BTreeMap,
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, IsTerminal, Read, Write},
     path::PathBuf,
     process::{Command, Stdio},
     time::Instant,
@@ -57,6 +58,7 @@ impl Session {
         let base =
             std::env::var_os("XDG_RUNTIME_DIR").map_or_else(std::env::temp_dir, PathBuf::from);
         let dir = base.join(format!("kyubey-{}", std::process::id()));
+        remove_stale(&base);
         let mut b = std::fs::DirBuilder::new();
         std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
         b.create(&dir)
@@ -93,7 +95,7 @@ impl Session {
         })
     }
 
-    fn connect(&self, dests: &[SshDest]) -> Result<Remote> {
+    pub fn connect(&self, dests: &[SshDest]) -> Result<Remote> {
         let mut last = None;
         for dest in dests {
             let r = Remote::Ssh {
@@ -106,6 +108,20 @@ impl Session {
             }
         }
         Err(last.context("no ssh destinations")?)
+    }
+}
+
+/// Ctrl-C skips our cleanup and leaves an empty directory; sockets in it close
+/// by themselves. `remove_dir` refuses anything that is not empty.
+fn remove_stale(base: &std::path::Path) {
+    for e in std::fs::read_dir(base).into_iter().flatten().flatten() {
+        let name = e.file_name();
+        let pid = name
+            .to_str()
+            .and_then(|n| n.strip_prefix("kyubey-")?.parse::<u32>().ok());
+        if pid.is_some_and(|p| !std::path::Path::new(&format!("/proc/{p}")).exists()) {
+            let _ = std::fs::remove_dir(e.path());
+        }
     }
 }
 
@@ -127,8 +143,12 @@ impl Drop for Session {
 }
 
 impl Remote {
-    /// `script` must be a fixed string; pass data on stdin.
+    /// `script` must be fixed or built with `shell_quote`.
     fn command(&self, script: &str) -> Command {
+        self.ssh(script, "-T")
+    }
+
+    fn ssh(&self, script: &str, tty: &str) -> Command {
         match self {
             Self::Local => {
                 let mut c = Command::new("sh");
@@ -137,7 +157,7 @@ impl Remote {
             }
             Self::Ssh { dest, control } => {
                 let mut c = Command::new("ssh");
-                c.args(["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6"])
+                c.args([tty, "-o", "BatchMode=yes", "-o", "ConnectTimeout=6"])
                     .args(["-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=4"])
                     .args(["-o", "ControlMaster=auto", "-o", "ControlPersist=60"])
                     .arg("-o")
@@ -154,7 +174,34 @@ impl Remote {
         run(&mut self.command("sh -s"), script.as_bytes())
     }
 
-    /// Run a fixed command line with `input` on stdin.
+    /// Run a command attached to the terminal, so progress, password prompts
+    /// and Ctrl-C work on the other side too.
+    pub fn interactive(&self, args: &[String]) -> Result<()> {
+        let mut c = match self {
+            Self::Local => {
+                let mut c = Command::new(&args[0]);
+                c.args(&args[1..]);
+                c
+            }
+            Self::Ssh { .. } => {
+                let line: Vec<_> = args.iter().map(|a| shell_quote(a)).collect();
+                let tty = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+                self.ssh(
+                    &format!("{REMOTE_PATH}exec {}", line.join(" ")),
+                    if tty { "-t" } else { "-T" },
+                )
+            }
+        };
+        let status = c
+            .status()
+            .with_context(|| format!("starting {}", args[0]))?;
+        if !status.success() {
+            bail!("{} failed ({status})", args[0]);
+        }
+        Ok(())
+    }
+
+    /// Run a command line (fixed, or built with `shell_quote`) with `input` on stdin.
     pub fn pipe(&self, command: &str, input: &[u8]) -> Result<String> {
         run(&mut self.command(&format!("{REMOTE_PATH}{command}")), input)
     }

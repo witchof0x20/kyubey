@@ -27,7 +27,15 @@ pub struct Candidate {
     pub upload_bps: Option<f64>,
     pub eval_secs: f64,
     pub cores: f64,
+    /// Actual over guessed build time on this builder so far.
+    pub correction: f64,
     pub work: Work,
+}
+
+impl Candidate {
+    pub fn guessed_build_secs(&self) -> f64 {
+        self.work.heavy_core_secs / self.cores.max(1.0) + self.work.trivial as f64 * TRIVIAL_SECS
+    }
 }
 
 #[derive(Debug)]
@@ -58,8 +66,7 @@ pub fn rank(candidates: Vec<Candidate>, cfg: &Config) -> Vec<Plan> {
         .into_iter()
         .map(|c| {
             let upload_secs = c.upload_bytes as f64 / c.upload_bps.unwrap_or(UNKNOWN_BPS).max(1.0);
-            let build_secs =
-                c.work.heavy_core_secs / c.cores.max(1.0) + c.work.trivial as f64 * TRIVIAL_SECS;
+            let build_secs = c.guessed_build_secs() * c.correction;
             let penalty = if c.local && c.on_battery {
                 cfg.battery_penalty
             } else {
