@@ -162,11 +162,12 @@ impl Remote {
     /// Bytes per second. Grows the sample so that slow links finish quickly.
     pub fn throughput(&self, up: bool) -> Result<f64> {
         let mut best = 0.0;
-        for size in [256 << 10, 4 << 20, 32 << 20] {
+        for size in [256 << 10, 1 << 20, 4 << 20, 16 << 20] {
             let secs = self.transfer(up, size)?;
-            best = size as f64 / secs;
-            // The next sample is at least 8x bigger; stop if it would take over ~5 s.
-            if secs > 0.5 {
+            best = f64::max(best, size as f64 / secs);
+            // Small samples mostly measure latency and understate fast links,
+            // so keep growing until one takes long enough to mean something.
+            if secs > 1.5 {
                 break;
             }
         }

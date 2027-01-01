@@ -7,32 +7,38 @@
   };
 
   outputs = { self, nixpkgs, flake-utils, rust-overlay, crane }:
-    flake-utils.lib.eachDefaultSystem (system:
-      let
-        pkgs = (import nixpkgs) {
-          inherit system;
-          overlays = [ (import rust-overlay) ];
-        };
-        rust_toolchain =
-          p: pkgs.rust-bin.stable.latest;
-        craneLib = (crane.mkLib pkgs).overrideToolchain (p: (rust_toolchain p).minimal);
-        nativeBuildInputs = [ pkgs.pkg-config ];
-        buildInputs = [ ];
-      in
-      rec {
-        defaultPackage = craneLib.buildPackage {
-          inherit nativeBuildInputs buildInputs;
-          src = ./.;
-        };
+    flake-utils.lib.eachDefaultSystem
+      (system:
+        let
+          pkgs = (import nixpkgs) {
+            inherit system;
+            overlays = [ (import rust-overlay) ];
+          };
+          rust_toolchain =
+            p: pkgs.rust-bin.stable.latest;
+          craneLib = (crane.mkLib pkgs).overrideToolchain (p: (rust_toolchain p).minimal);
+        in
+        {
+          packages.default = craneLib.buildPackage {
+            src = craneLib.cleanCargoSource ./.;
+            strictDeps = true;
+            meta.mainProgram = "kyubey";
+          };
 
-        devShell = pkgs.mkShell {
-          inherit buildInputs;
-          nativeBuildInputs = nativeBuildInputs ++ [
-            ((rust_toolchain pkgs).default.override {
-              extensions = [ "rust-src" "rustfmt" "rust-analyzer" "clippy" ];
-            })
-          ];
-        };
-      }
-    );
+          checks = {
+            package = self.packages.${system}.default;
+            hm-module = import ./nix/hm-module-check.nix { inherit self pkgs; };
+          };
+
+          devShells.default = pkgs.mkShell {
+            nativeBuildInputs = [
+              ((rust_toolchain pkgs).default.override {
+                extensions = [ "rust-src" "rustfmt" "rust-analyzer" "clippy" ];
+              })
+            ];
+          };
+        }
+      ) // {
+      homeManagerModules.default = import ./nix/hm-module.nix self;
+    };
 }

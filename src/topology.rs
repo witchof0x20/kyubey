@@ -88,7 +88,8 @@ fn peer_script(own_port: u16, peers: &[Option<Endpoint>]) -> String {
         r#"PATH="$PATH:/run/current-system/sw/bin:/usr/bin:/bin"
 key() { ssh-keyscan -T 4 -t ed25519 -p "$1" "$2" 2>/dev/null | awk '$2=="ssh-ed25519"{print $3; exit}'; }
 me() { k=$(key "$1" 127.0.0.1); [ -n "$k" ] && echo "self $k"; }
-peer() { k=$(key "$2" "$3"); echo "peer $1 ${k:--}"; }
+# An overlay network may still be setting up its first connection: try twice.
+peer() { k=$(key "$2" "$3"); [ -n "$k" ] || k=$(key "$2" "$3"); echo "peer $1 ${k:--}"; }
 me 22
 "#,
     );

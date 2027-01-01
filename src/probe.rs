@@ -13,10 +13,11 @@ k=$(uname -s); echo "kernel=$k"
 echo "cpus=$(getconf _NPROCESSORS_ONLN)"
 echo "load=$(uptime | sed 's/.*load average[s]*: *//; s/[, ].*//')"
 if [ "$k" = Darwin ]; then
-  idle=$(top -l 2 -n 0 -s 1 | awk '/CPU usage/ {v=$7} END {sub("%","",v); print v}')
+  idle=$(top -l 2 -n 0 -s 3 | awk '/CPU usage/ {v=$7} END {sub("%","",v); print v}')
   bat=0; pmset -g batt 2>/dev/null | grep -q 'Battery Power' && bat=1
 else
-  a=$(head -n 1 /proc/stat); sleep 1; b=$(head -n 1 /proc/stat)
+  # Long enough to average over short spikes.
+  a=$(head -n 1 /proc/stat); sleep 3; b=$(head -n 1 /proc/stat)
   idle=$(printf '%s\n%s\n' "$a" "$b" | awk '{t=0; for(i=2;i<=9;i++) t+=$i; d=$5+$6; if(NR==1){t0=t;d0=d}} END {p=(t>t0)?100*(d-d0)/(t-t0):0; if(p<0)p=0; if(p>100)p=100; printf "%.1f", p}')
   bat=0
   for s in /sys/class/power_supply/*; do
@@ -28,7 +29,8 @@ fi
 echo "idle_pct=$idle"
 echo "disk_free_kb=$(df -Pk /nix/store | awk 'NR==2{print $4}')"
 echo "battery=$bat"
-{ nix config show 2>/dev/null || nix show-config 2>/dev/null; } | sed -nE 's/^(system|extra-platforms|max-jobs|system-features) = ?/nix.\1=/p'
+n() { nix --extra-experimental-features nix-command "$@" 2>/dev/null; }
+{ n config show || n show-config; } | sed -nE 's/^(system|extra-platforms|max-jobs|system-features) = ?/nix.\1=/p'
 echo end=1
 "#;
 
