@@ -7,47 +7,56 @@ use crate::{
     probe::Probe,
     types::StorePath,
 };
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-/// The part of the build graph that no binary cache can supply.
+/// Everything needed to build `root`, as it stands in the local store.
+pub struct Closure(BTreeMap<StorePath, PathInfo>);
+
+impl Closure {
+    pub fn load(root: &StorePath) -> Result<Self> {
+        Ok(Self(nix::path_infos(&nix::closure(root)?, None)?))
+    }
+}
+
+/// The part of the build graph that some host would have to build.
 pub struct Graph {
-    pub root: StorePath,
-    /// Every derivation and source needed to build `root`.
-    pub closure: BTreeMap<StorePath, PathInfo>,
-    /// Derivations whose outputs no cache has.
+    root: StorePath,
+    /// Derivations with an output that some host lacks and no cache has.
     uncached: HashMap<StorePath, Drv>,
-    /// Cached outputs directly needed by those, with their download size.
+    /// Outputs that some host lacks but a cache has, with their download size.
     cached: HashMap<StorePath, u64>,
     /// derivation -> output name -> path, for everything visited.
     outputs: HashMap<StorePath, BTreeMap<String, StorePath>>,
+    /// For each host, in the order given to `load`, the outputs it lacks.
+    missing: Vec<Result<HashSet<StorePath>>>,
 }
 
 impl Graph {
-    pub fn load(root: StorePath) -> Result<Self> {
-        let paths = nix::closure(&root)?;
-        let closure = nix::path_infos(&paths, None)?;
+    /// Walks one dependency level at a time, so each level costs one batched
+    /// query per host and cache. Only follows what some host lacks: walking as
+    /// if nothing were present would descend into the whole bootstrap chain.
+    pub fn load(root: &StorePath, hosts: &[&Remote]) -> Result<Self> {
         let caches = nix::substituters()?;
         let mut g = Self {
             root: root.clone(),
-            closure,
             uncached: HashMap::new(),
             cached: HashMap::new(),
             outputs: HashMap::new(),
+            missing: hosts.iter().map(|_| Ok(HashSet::new())).collect(),
         };
-        // (derivation, output) pairs, one dependency level at a time so each
-        // level is a single batched cache query.
         let mut seen: HashSet<(StorePath, String)> = HashSet::new();
-        let first = read_drv(&root)?;
-        let mut level: Vec<(StorePath, String)> = first
+        let mut parsed: HashMap<StorePath, Drv> = HashMap::new();
+        let first = read_drv(root)?;
+        let mut level: Vec<_> = first
             .outputs
             .keys()
             .map(|o| (root.clone(), o.clone()))
             .collect();
-        let mut parsed = HashMap::from([(root, first)]);
+        parsed.insert(root.clone(), first);
         while !level.is_empty() {
             let mut wanted = Vec::new();
-            for (d, o) in level.drain(..) {
+            for (d, o) in std::mem::take(&mut level) {
                 if !seen.insert((d.clone(), o.clone())) {
                     continue;
                 }
@@ -67,7 +76,8 @@ impl Graph {
                     .clone();
                 wanted.push((d, out));
             }
-            let mut left: BTreeSet<StorePath> = wanted.iter().map(|w| w.1.clone()).collect();
+            let asked: BTreeSet<StorePath> = wanted.iter().map(|w| w.1.clone()).collect();
+            let mut left = g.ask_hosts(hosts, &asked);
             for cache in &caches {
                 for (p, i) in nix::path_infos(&left, Some(cache))
                     .with_context(|| format!("asking {cache}"))?
@@ -90,8 +100,32 @@ impl Graph {
         Ok(g)
     }
 
-    fn outputs_to_check(&self) -> impl Iterator<Item = &StorePath> {
-        self.outputs.values().flat_map(|m| m.values())
+    /// Record which of `asked` each host lacks; returns those any host lacks.
+    /// A host that fails is not asked again.
+    fn ask_hosts(&mut self, hosts: &[&Remote], asked: &BTreeSet<StorePath>) -> BTreeSet<StorePath> {
+        let answers: Vec<_> = std::thread::scope(|s| {
+            let jobs: Vec<_> = hosts
+                .iter()
+                .zip(&self.missing)
+                .map(|(h, m)| m.is_ok().then(|| s.spawn(|| nix::missing(h, asked))))
+                .collect();
+            jobs.into_iter()
+                .map(|j| j.map(|j| j.join().expect("store query panicked")))
+                .collect()
+        });
+        let mut any = BTreeSet::new();
+        for (slot, answer) in self.missing.iter_mut().zip(answers) {
+            match (slot, answer) {
+                (Ok(known), Some(Ok(new))) => {
+                    any.extend(new.iter().cloned());
+                    known.extend(new);
+                }
+                (slot, Some(Err(e))) => *slot = Err(e),
+                (_, None) => {}
+                (Err(_), Some(Ok(_))) => unreachable!("failed hosts are not asked"),
+            }
+        }
+        any
     }
 }
 
@@ -119,16 +153,15 @@ pub struct Need {
 }
 
 impl Need {
-    pub fn on(host: &Remote, probe: &Probe, g: &Graph, flake: &Flake) -> Result<Self> {
-        let mut ask: HashSet<&StorePath> = g.outputs_to_check().collect();
-        ask.insert(&flake.source);
-        if !matches!(host, Remote::Local) {
-            ask.extend(g.closure.keys());
+    /// What sending the plan to a host would take.
+    pub fn transfer(host: &Remote, closure: &Closure, flake: &Flake) -> Result<Self> {
+        if matches!(host, Remote::Local) {
+            return Ok(Self::default());
         }
-        let missing = nix::missing(host, ask)?;
+        let missing = nix::missing(host, closure.0.keys().chain([&flake.source]))?;
         let mut n = Self::default();
 
-        for i in g.closure.values().filter(|i| missing.contains(&i.path)) {
+        for i in closure.0.values().filter(|i| missing.contains(&i.path)) {
             if !i.path.is_drv() && flake.fetchable.contains(&i.nar_hash) {
                 n.self_fetch += i.nar_size;
             } else {
@@ -142,6 +175,12 @@ impl Need {
                 .nar_size;
         }
 
+        Ok(n)
+    }
+
+    /// Add what host number `index` of the graph would build and fetch.
+    pub fn add_builds(&mut self, index: usize, probe: &Probe, g: &Graph) -> Result<()> {
+        let missing = g.missing[index].as_ref().map_err(|e| anyhow!("{e:#}"))?;
         let mut fetched = HashSet::new();
         let mut seen = HashSet::new();
         let mut todo: Vec<(&StorePath, &String)> =
@@ -153,7 +192,7 @@ impl Need {
             }
             if let Some(size) = g.cached.get(out) {
                 if fetched.insert(out) {
-                    n.fetch_bytes += size;
+                    self.fetch_bytes += size;
                 }
                 continue;
             }
@@ -161,15 +200,15 @@ impl Need {
                 continue;
             }
             let drv = &g.uncached[d];
-            n.add(d, drv, probe);
+            self.add(d, drv, probe);
             todo.extend(
                 drv.input_drvs
                     .iter()
                     .flat_map(|(i, os)| os.iter().map(move |o| (i, o))),
             );
         }
-        n.heavy.sort();
-        Ok(n)
+        self.heavy.sort();
+        Ok(())
     }
 
     fn add(&mut self, path: &StorePath, drv: &Drv, probe: &Probe) {

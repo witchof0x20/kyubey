@@ -4,7 +4,7 @@ use kyubey::{
     config::Config,
     cores,
     exec::{Remote, Session},
-    gather::{Graph, Need},
+    gather::{Closure, Graph, Need},
     hosts::{self, HostsFile, Kind},
     nix,
     plan::{self, Candidate, Decision},
@@ -429,7 +429,6 @@ fn make_plan(
     });
     let (root, eval_secs) = evaluated?;
     eprintln!("comparing stores ...");
-    let graph = Graph::load(root)?;
 
     let scan = store.topology()?.networks.remove(&state::network_key());
     let mut ruled_out: Vec<(HostName, String)> = Vec::new();
@@ -443,15 +442,32 @@ fn make_plan(
             Err(e) => ruled_out.push((n, format!("unreachable: {}", last_line(&e)))),
         }
     }
-    let needs: Vec<Result<Need>> = std::thread::scope(|s| {
-        let jobs: Vec<_> = ready
-            .iter()
-            .map(|(_, r, p)| s.spawn(|| Need::on(r, p, &graph, &flake)))
-            .collect();
-        jobs.into_iter()
-            .map(|j| j.join().expect("store comparison panicked"))
-            .collect()
+    let remotes: Vec<&Remote> = ready.iter().map(|(_, r, _)| r).collect();
+    let (graph, transfers) = std::thread::scope(|s| {
+        let graph = s.spawn(|| Graph::load(&root, &remotes));
+        let transfers = Closure::load(&root).map(|closure| {
+            std::thread::scope(|t| {
+                let jobs: Vec<_> = remotes
+                    .iter()
+                    .map(|r| t.spawn(|| Need::transfer(r, &closure, &flake)))
+                    .collect();
+                jobs.into_iter()
+                    .map(|j| j.join().expect("store comparison panicked"))
+                    .collect::<Vec<_>>()
+            })
+        });
+        (graph.join().expect("graph walk panicked"), transfers)
     });
+    let graph = graph?;
+    let needs = transfers?
+        .into_iter()
+        .zip(&ready)
+        .enumerate()
+        .map(|(i, (need, (_, _, p)))| {
+            let mut need = need?;
+            need.add_builds(i, p, &graph)?;
+            anyhow::Ok(need)
+        });
 
     let mut candidates = Vec::new();
     let mut details: BTreeMap<HostName, (Need, Option<u32>)> = BTreeMap::new();
@@ -532,15 +548,14 @@ fn make_plan(
                 duration(p.upload_secs)
             );
         }
-        let own = if c.local || c.remote_eval {
-            0
-        } else {
-            need.self_fetch
+        let inputs = match (c.local, c.remote_eval) {
+            (true, _) => String::new(),
+            (_, true) => ", plus any flake inputs it lacks".into(),
+            (_, false) => format!(", {} of locked inputs", bytes(need.self_fetch)),
         };
         println!(
-            "     fetch   at least {} from caches, {} of locked inputs",
-            bytes(need.fetch_bytes),
-            bytes(own)
+            "     fetch   at least {} from caches{inputs}",
+            bytes(need.fetch_bytes)
         );
         if c.remote_eval && flake.private_inputs > 0 {
             println!(
