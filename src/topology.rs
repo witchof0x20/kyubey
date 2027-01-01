@@ -7,6 +7,7 @@ use crate::{
     run::shell_quote,
     state::Network,
     types::{CacheUrl, HostName, SshDest},
+    ui::{Event, Watch},
 };
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -179,8 +180,26 @@ me 22
     s + "wait\necho end\n"
 }
 
-pub fn scan(session: &Session, hosts: &HostsFile, speed: bool, now: u64, net: &Network) -> Scan {
-    let remotes = session.connect_all(hosts);
+pub fn scan(
+    session: &Session,
+    hosts: &HostsFile,
+    speed: bool,
+    now: u64,
+    net: &Network,
+    watch: &dyn Watch,
+) -> Scan {
+    let remotes = session.connect_all(hosts, |n, r| {
+        watch.event(
+            n,
+            match r {
+                Ok(Remote::Ssh { dest, .. }) => Event::Connected {
+                    via: dest.to_string(),
+                },
+                Ok(Remote::Local) => return,
+                Err(e) => Event::Unreachable { why: last_line(e) },
+            },
+        );
+    });
     // One row per address, since a host may have a LAN and an overlay name.
     let targets: Vec<(HostName, Option<Endpoint>)> = hosts
         .hosts
@@ -212,7 +231,10 @@ pub fn scan(session: &Session, hosts: &HostsFile, speed: bool, now: u64, net: &N
             .filter_map(|(n, j)| match j.join().expect("peer scan panicked") {
                 Ok(p) => Some((n.clone(), p)),
                 Err(e) => {
-                    eprintln!("{n}: peer scan failed: {e:#}");
+                    watch.event(
+                        n,
+                        Event::Note(format!("could not ask what it reaches: {e:#}")),
+                    );
                     None
                 }
             })
@@ -249,8 +271,20 @@ pub fn scan(session: &Session, hosts: &HostsFile, speed: bool, now: u64, net: &N
         }
     }
 
+    for (n, row) in &links {
+        let others = row.keys().filter(|h| answers.contains_key(*h)).count();
+        let reached = row.values().filter(|l| **l == Link::Direct).count();
+        watch.event(
+            n,
+            Event::Peers {
+                reached,
+                of: others,
+            },
+        );
+    }
+
     let cache_bps = if speed {
-        cache_speeds(session, &remotes)
+        cache_speeds(session, &remotes, watch)
     } else {
         BTreeMap::new()
     };
@@ -258,22 +292,21 @@ pub fn scan(session: &Session, hosts: &HostsFile, speed: bool, now: u64, net: &N
     // One host at a time: parallel transfers would compete for our own uplink.
     let mut reached = BTreeMap::new();
     for (n, r) in &remotes {
-        let r = match r {
-            Ok(r) => r,
-            Err(e) => {
-                eprintln!("{n}: unreachable: {e:#}");
-                continue;
-            }
-        };
-        let Remote::Ssh { dest, .. } = r else {
+        let Ok(r @ Remote::Ssh { dest, .. }) = r else {
             continue;
         };
         let measure = |up| {
-            speed.then(|| {
-                r.throughput(up)
-                    .map_err(|e| eprintln!("{n}: speed test failed: {e:#}"))
-                    .ok()
-            })?
+            if !speed {
+                return None;
+            }
+            let bps = r.throughput(up, &|done, total| {
+                watch.event(n, Event::Transfer { up, done, total });
+            });
+            let bps = bps
+                .map_err(|e| watch.event(n, Event::Note(format!("speed test failed: {e:#}"))))
+                .ok();
+            watch.event(n, Event::Speed { up, bps });
+            bps
         };
         reached.insert(
             n.clone(),
@@ -283,6 +316,7 @@ pub fn scan(session: &Session, hosts: &HostsFile, speed: bool, now: u64, net: &N
                 down_bps: measure(false),
             },
         );
+        watch.event(n, Event::Done);
     }
     Scan {
         scanned_at: now,
@@ -295,15 +329,27 @@ pub fn scan(session: &Session, hosts: &HostsFile, speed: bool, now: u64, net: &N
     }
 }
 
+fn last_line(e: &anyhow::Error) -> String {
+    format!("{e:#}")
+        .lines()
+        .last()
+        .unwrap_or_default()
+        .to_string()
+}
+
 /// Downloads part of one large file from the public cache on every host.
 fn cache_speeds(
     session: &Session,
     remotes: &BTreeMap<HostName, Result<Remote>>,
+    watch: &dyn Watch,
 ) -> BTreeMap<HostName, f64> {
     let url = match test_file() {
         Ok(u) => u,
         Err(e) => {
-            eprintln!("not measuring cache speed: {e:#}");
+            watch.event(
+                session.local_name(),
+                Event::Note(format!("not measuring cache speed: {e:#}")),
+            );
             return BTreeMap::new();
         }
     };
@@ -325,7 +371,15 @@ fn cache_speeds(
     std::thread::scope(|s| {
         let jobs: Vec<_> = all
             .chain([local])
-            .map(|(n, r)| (n, s.spawn(move || measure(r))))
+            .map(|(n, r)| {
+                let measure = &measure;
+                let job = s.spawn(move || {
+                    let bps = measure(r)?;
+                    watch.event(n, Event::Cache { bps });
+                    Some(bps)
+                });
+                (n, job)
+            })
             .collect();
         jobs.into_iter()
             .filter_map(|(n, j)| Some((n.clone(), j.join().expect("speed test panicked")?)))

@@ -359,3 +359,29 @@ fn input_changes() {
         "newer commit from 2025-12-20"
     );
 }
+
+#[test]
+fn mac_networks_are_told_apart() {
+    use kyubey::state::mac_gateway;
+    let route = "   route to: default\n    gateway: 10.0.0.1\n  interface: en0\n";
+    let arp = |_: &str| "? (10.0.0.1) at a8:9c:0:1:2:3 on en0 ifscope [ethernet]\n".to_string();
+    assert_eq!(
+        mac_gateway(route, arp).unwrap().1,
+        "en0 10.0.0.1 a8:9c:0:1:2:3"
+    );
+    let none = |_: &str| "10.0.0.1 (10.0.0.1) -- no entry\n".to_string();
+    assert_eq!(mac_gateway(route, none).unwrap().1, "en0 10.0.0.1 ?");
+    assert!(mac_gateway("route: not in table", arp).is_none());
+}
+
+#[test]
+fn link_grid() {
+    let text = r#"{"scanned_at":1,"reached":{},"links":{
+        "birch":{"maple":"direct","oak":"none"},"maple":{"birch":"unverified","oak":"none"}}}"#;
+    let g = kyubey::ui::grid(&serde_json::from_str(text).unwrap());
+    let plain = console::strip_ansi_codes(&g);
+    let lines: Vec<_> = plain.lines().collect();
+    assert_eq!(lines[1], " 1 birch  ·  ●");
+    assert_eq!(lines[2], " 2 maple  ○  ·");
+    assert!(lines[3].contains("identity unknown") && !plain.contains("oak"));
+}

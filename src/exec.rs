@@ -250,13 +250,26 @@ impl Session {
     }
 
     /// Connect to every host at once, trying each one's destinations in order.
-    pub fn connect_all(&self, hosts: &HostsFile) -> BTreeMap<HostName, Result<Remote>> {
+    /// Calls `tell` as each one answers or fails.
+    pub fn connect_all(
+        &self,
+        hosts: &HostsFile,
+        tell: impl Fn(&HostName, &Result<Remote>) + Sync,
+    ) -> BTreeMap<HostName, Result<Remote>> {
         std::thread::scope(|s| {
             let jobs: Vec<_> = hosts
                 .hosts
                 .iter()
                 .filter(|(n, _)| **n != self.local_name)
-                .map(|(n, h)| (n.clone(), s.spawn(|| self.connect(&h.ssh))))
+                .map(|(n, h)| {
+                    let tell = &tell;
+                    let job = s.spawn(move || {
+                        let r = self.connect(&h.ssh);
+                        tell(n, &r);
+                        r
+                    });
+                    (n.clone(), job)
+                })
                 .collect();
             jobs.into_iter()
                 .map(|(n, j)| (n, j.join().expect("connect panicked")))
@@ -280,6 +293,15 @@ impl Session {
     }
 }
 
+/// Asks the system rather than /proc, which macOS does not have.
+fn is_running(pid: u32) -> bool {
+    let mut c = Command::new("kill");
+    c.args(["-s", "0", "--", &pid.to_string()])
+        .stdin(Stdio::null());
+    // If we cannot tell, leave it alone.
+    c.output().map_or(true, |o| o.status.success())
+}
+
 /// Being killed skips our cleanup. Clear out the sockets of sessions whose
 /// process is gone, and nothing else: `remove_dir` needs an empty directory.
 pub fn remove_stale(base: &std::path::Path) {
@@ -288,7 +310,7 @@ pub fn remove_stale(base: &std::path::Path) {
         let pid = name
             .to_str()
             .and_then(|n| n.strip_prefix("kyubey-")?.parse::<u32>().ok());
-        if pid.is_some_and(|p| !std::path::Path::new(&format!("/proc/{p}")).exists()) {
+        if pid.is_some_and(|p| !is_running(p)) {
             for f in std::fs::read_dir(e.path()).into_iter().flatten().flatten() {
                 let own = f.path().extension().is_some_and(|x| x == "lock");
                 if own || f.file_type().is_ok_and(|t| t.is_socket()) {
@@ -482,10 +504,11 @@ impl Remote {
     }
 
     /// Bytes per second. Grows the sample so that slow links finish quickly.
-    pub fn throughput(&self, up: bool) -> Result<f64> {
+    /// `progress` gets the bytes so far and in total.
+    pub fn throughput(&self, up: bool, progress: &dyn Fn(u64, u64)) -> Result<f64> {
         let mut best = 0.0;
         for size in [256 << 10, 1 << 20, 4 << 20, 16 << 20] {
-            let secs = self.transfer(up, size)?;
+            let secs = self.transfer(up, size, progress)?;
             best = f64::max(best, size as f64 / secs);
             // Small samples mostly measure latency and understate fast links,
             // so keep growing until one takes long enough to mean something.
@@ -496,7 +519,9 @@ impl Remote {
         Ok(best)
     }
 
-    fn transfer(&self, up: bool, size: usize) -> Result<f64> {
+    fn transfer(&self, up: bool, size: usize, progress: &dyn Fn(u64, u64)) -> Result<f64> {
+        const PIECE: usize = 64 << 10;
+        let told = |done: usize| progress(done as u64, size as u64);
         let script = if up {
             "echo ready; cat >/dev/null; echo done".to_string()
         } else {
@@ -516,12 +541,27 @@ impl Remote {
             bail!("unexpected reply {line:?}");
         }
         let start = Instant::now();
-        let mut rest = Vec::new();
+        told(0);
         if up {
-            stdin.write_all(&vec![0; size])?;
+            for done in (0..size).step_by(PIECE) {
+                let n = PIECE.min(size - done);
+                stdin.write_all(&[0; PIECE][..n])?;
+                told(done + n);
+            }
         }
         drop(stdin);
-        out.read_to_end(&mut rest)?;
+        let mut rest = Vec::new();
+        let mut piece = vec![0; PIECE];
+        loop {
+            let n = out.read(&mut piece)?;
+            if n == 0 {
+                break;
+            }
+            rest.extend_from_slice(&piece[..n]);
+            if !up {
+                told(rest.len());
+            }
+        }
         let secs = start.elapsed().as_secs_f64();
         let complete = if up {
             rest == b"done\n"

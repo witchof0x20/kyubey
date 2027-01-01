@@ -248,7 +248,34 @@ pub fn iwd_wifi(reply: &Value, dev: &str) -> Option<(String, Option<String>)> {
     Some((ssid, bssid))
 }
 
+/// From `route -n get default` and `arp -n GATEWAY` on macOS.
+pub fn mac_gateway(route: &str, arp: impl Fn(&str) -> String) -> Option<(String, String)> {
+    let get = |k: &str| {
+        let value = route
+            .lines()
+            .find_map(|l| l.trim().strip_prefix(k)?.strip_prefix(':'));
+        value.map(|v| v.trim().to_string())
+    };
+    let (gateway, dev) = (get("gateway")?, get("interface")?);
+    let arp = arp(&gateway);
+    let mac = arp
+        .lines()
+        .find_map(|l| l.split(" at ").nth(1)?.split(' ').next());
+    let mac = mac.filter(|m| m.contains(':')).unwrap_or("?");
+    Some((dev.clone(), format!("{dev} {gateway} {mac}")))
+}
+
 fn default_route() -> Option<(String, String)> {
+    if cfg!(target_os = "macos") {
+        let text = |c: &mut Command| {
+            let out = c.output().map(|o| o.stdout).unwrap_or_default();
+            String::from_utf8_lossy(&out).into_owned()
+        };
+        let route = text(Command::new("/sbin/route").args(["-n", "get", "default"]));
+        return mac_gateway(&route, |g| {
+            text(Command::new("/usr/sbin/arp").args(["-n", g]))
+        });
+    }
     let ip = |args: &[&str]| query(Command::new("ip").arg("-j").args(args));
     let routes = ip(&["route", "show", "default"])?;
     let r = routes

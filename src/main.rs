@@ -21,6 +21,7 @@ use kyubey::{
     transfer::Options,
     trust::{Trust, TrustDb, parse_own, parse_selection},
     types::{CacheUrl, HostName, StorePath},
+    ui,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -336,7 +337,7 @@ fn init(dir: &Path, store: &Store) -> Result<()> {
 }
 
 fn probe_all(session: &Session, hosts: &HostsFile) -> BTreeMap<HostName, Result<(Remote, Probe)>> {
-    let mut remotes = session.connect_all(hosts);
+    let mut remotes = session.connect_all(hosts, |_, _| {});
     remotes.insert(session.local_name().clone(), Ok(Remote::Local));
     std::thread::scope(|s| {
         let jobs: Vec<_> = remotes
@@ -397,7 +398,15 @@ fn scan(hosts: &HostsFile, store: &Store, speed_test: bool, cached: bool) -> Res
     if !cached {
         let session = Session::new()?;
         let now = now()?;
-        let mut new = topology::scan(&session, hosts, speed_test, now, &net);
+        let fancy = std::io::stderr().is_terminal() && std::io::stdout().is_terminal();
+        let fancy = fancy.then(|| {
+            let title = format!("Scanning from {} on {}", session.local_name(), net.name());
+            eprintln!("{}\n", console::style(title).bold());
+            ui::Fancy::new(hosts.hosts.keys(), session.local_name())
+        });
+        let watch: &dyn ui::Watch = fancy.as_ref().map_or(&ui::Plain, |f| f);
+        let mut new = topology::scan(&session, hosts, speed_test, now, &net, watch);
+        watch.event(session.local_name(), ui::Event::Done);
         // Skipping the speed test should not forget earlier measurements.
         if let (false, Some(old)) = (speed_test, all.networks.get(&net.key())) {
             for (n, r) in &mut new.reached {
@@ -408,6 +417,12 @@ fn scan(hosts: &HostsFile, store: &Store, speed_test: bool, cached: bool) -> Res
         }
         all.save(&net, new);
         store.save_topology(&all)?;
+        if fancy.is_some()
+            && let Some(found) = all.find(&net)
+        {
+            println!("\n{}", ui::grid(&found.scan));
+            return Ok(());
+        }
     }
     let saved = all.find(&net).context("no saved scan for this network")?;
     println!("Network: {}", net.name());
@@ -439,6 +454,10 @@ fn print_scan(s: &Scan) {
         println!("  {n:<18} {:>9}", speed(Some(*bps)));
     }
     println!("\nBetween hosts:");
+    if std::io::stdout().is_terminal() {
+        println!("{}", ui::grid(s));
+        return;
+    }
     for (from, row) in &s.links {
         let of = |l: Link| {
             let v: Vec<_> = row

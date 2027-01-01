@@ -95,7 +95,7 @@ fn stream_from_here() {
         .map(|i| i.nar_size)
         .sum();
     let link = kyubey::transfer::Link {
-        bps: to.throughput(true).ok(),
+        bps: to.throughput(true, &|_, _| {}).ok(),
         rtt: to.round_trip().ok(),
     };
     let start = std::time::Instant::now();
