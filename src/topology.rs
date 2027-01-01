@@ -2,6 +2,7 @@
 use crate::{
     exec::{Endpoint, Remote, Session, endpoint},
     hosts::HostsFile,
+    state::Network,
     types::{HostName, SshDest},
 };
 use anyhow::{Context, Result, bail};
@@ -11,14 +12,33 @@ use std::collections::BTreeMap;
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Topology {
-    /// Keyed by `state::network_key`.
+    /// Keyed by `Network::key`.
     pub networks: BTreeMap<String, Scan>,
+}
+
+impl Topology {
+    /// The scan for `net`, re-keying one saved before SSIDs were recorded.
+    pub fn adopt(&mut self, net: &Network) -> Option<&mut Scan> {
+        let key = net.key();
+        if let Some(gateway) = &net.gateway
+            && *gateway != key
+            && !self.networks.contains_key(&key)
+            && let Some(mut old) = self.networks.remove(gateway)
+        {
+            old.gateway = Some(gateway.clone());
+            self.networks.insert(key.clone(), old);
+        }
+        self.networks.get_mut(&key)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Scan {
     pub scanned_at: u64,
+    /// Where it was measured: unrelated networks can share an SSID.
+    #[serde(default)]
+    pub gateway: Option<String>,
     /// Hosts this machine reached.
     pub reached: BTreeMap<HostName, Reach>,
     /// from -> to
@@ -105,7 +125,7 @@ me 22
     s + "wait\necho end\n"
 }
 
-pub fn scan(session: &Session, hosts: &HostsFile, speed: bool, now: u64) -> Scan {
+pub fn scan(session: &Session, hosts: &HostsFile, speed: bool, now: u64, net: &Network) -> Scan {
     let remotes = session.connect_all(hosts);
     // One row per address, since a host may have a LAN and an overlay name.
     let targets: Vec<(HostName, Option<Endpoint>)> = hosts
@@ -206,6 +226,7 @@ pub fn scan(session: &Session, hosts: &HostsFile, speed: bool, now: u64) -> Scan
     }
     Scan {
         scanned_at: now,
+        gateway: net.gateway.clone(),
         reached,
         links,
     }

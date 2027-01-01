@@ -97,28 +97,85 @@ impl Store {
     }
 }
 
-/// Identifies the network by its default gateway, so that home, a train and a
-/// plane keep separate measurements.
-pub fn network_key() -> String {
-    let ip = |args: &[&str]| -> Option<Value> {
-        let out = Command::new("ip").arg("-j").args(args).output().ok()?;
-        serde_json::from_slice(&out.stdout).ok()
-    };
-    let key = || {
-        let routes = ip(&["route", "show", "default"])?;
-        let r = routes
-            .as_array()?
-            .iter()
-            .min_by_key(|r| r.get("metric").and_then(Value::as_u64).unwrap_or(0))?;
-        let gateway = r.get("gateway")?.as_str()?;
-        let dev = r.get("dev")?.as_str()?;
-        let neigh = ip(&["neigh", "show", gateway, "dev", dev])?;
-        let mac = neigh
-            .get(0)
-            .and_then(|n| n.get("lladdr"))
-            .and_then(Value::as_str)
-            .unwrap_or("?");
-        Some(format!("{dev} {gateway} {mac}"))
-    };
-    key().unwrap_or_else(|| "unknown".into())
+/// The network this machine is on. Wi-Fi is identified by SSID, so roaming
+/// between access points and subnets keeps one scan; wired by its gateway.
+#[derive(Clone, Debug)]
+pub struct Network {
+    pub ssid: Option<String>,
+    /// Interface, address and MAC of the default gateway.
+    pub gateway: Option<String>,
+}
+
+impl Network {
+    pub fn current() -> Self {
+        let Some((dev, gateway)) = default_route() else {
+            return Self {
+                ssid: None,
+                gateway: None,
+            };
+        };
+        let ssid = query(Command::new("busctl").args([
+            "--json=short",
+            "call",
+            "net.connman.iwd",
+            "/",
+            "org.freedesktop.DBus.ObjectManager",
+            "GetManagedObjects",
+        ]))
+        .and_then(|v| iwd_ssid(&v, &dev));
+        Self {
+            ssid,
+            gateway: Some(gateway),
+        }
+    }
+
+    pub fn key(&self) -> String {
+        match (&self.ssid, &self.gateway) {
+            (Some(s), _) => format!("wifi {s}"),
+            (None, Some(g)) => g.clone(),
+            (None, None) => "unknown".into(),
+        }
+    }
+
+    /// For display. An SSID is chosen by strangers, so escape control characters.
+    pub fn name(&self) -> String {
+        self.key().escape_debug().to_string()
+    }
+}
+
+fn query(cmd: &mut Command) -> Option<Value> {
+    serde_json::from_slice(&cmd.output().ok()?.stdout).ok()
+}
+
+/// The SSID that interface `dev` is connected to, from iwd's object tree.
+pub fn iwd_ssid(reply: &Value, dev: &str) -> Option<String> {
+    let objects = reply.get("data")?.get(0)?.as_object()?;
+    let prop = |o: &Value, iface: &str, name: &str| o.get(iface)?.get(name)?.get("data").cloned();
+    let (path, _) = objects.iter().find(|(_, o)| {
+        prop(o, "net.connman.iwd.Device", "Name").is_some_and(|n| n.as_str() == Some(dev))
+    })?;
+    let network = "net.connman.iwd.Network";
+    let connected = objects.values().find(|o| {
+        prop(o, network, "Connected") == Some(Value::Bool(true))
+            && prop(o, network, "Device").is_some_and(|d| d.as_str() == Some(path))
+    })?;
+    Some(prop(connected, network, "Name")?.as_str()?.to_string())
+}
+
+fn default_route() -> Option<(String, String)> {
+    let ip = |args: &[&str]| query(Command::new("ip").arg("-j").args(args));
+    let routes = ip(&["route", "show", "default"])?;
+    let r = routes
+        .as_array()?
+        .iter()
+        .min_by_key(|r| r.get("metric").and_then(Value::as_u64).unwrap_or(0))?;
+    let gateway = r.get("gateway")?.as_str()?;
+    let dev = r.get("dev")?.as_str()?;
+    let neigh = ip(&["neigh", "show", gateway, "dev", dev])?;
+    let mac = neigh
+        .get(0)
+        .and_then(|n| n.get("lladdr"))
+        .and_then(Value::as_str)
+        .unwrap_or("?");
+    Some((dev.into(), format!("{dev} {gateway} {mac}")))
 }

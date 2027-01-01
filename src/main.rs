@@ -9,7 +9,7 @@ use kyubey::{
     nix,
     plan::{self, Candidate, Decision},
     probe::{self, Probe},
-    state::{self, Store},
+    state::{self, Network, Store},
     topology::{self, Link, Scan},
     trust::{TrustDb, parse_selection},
     types::HostName,
@@ -229,7 +229,7 @@ fn probe_all(session: &Session, hosts: &HostsFile) -> BTreeMap<HostName, Result<
 
 fn show_hosts(hosts: &HostsFile, store: &Store) -> Result<()> {
     let session = Session::new()?;
-    let scan = store.topology()?.networks.remove(&state::network_key());
+    let scan = store.topology()?.adopt(&Network::current()).cloned();
     println!(
         "{:<18} {:<15} {:>5} {:>6} {:>5} {:>7} {:>8} {:>7} {:>9} {:>9}",
         "HOST", "SYSTEM", "CORES", "LOAD", "IDLE", "MAY USE", "DISK", "POWER", "UP", "DOWN"
@@ -261,28 +261,30 @@ fn show_hosts(hosts: &HostsFile, store: &Store) -> Result<()> {
 }
 
 fn scan(hosts: &HostsFile, store: &Store, speed_test: bool, cached: bool) -> Result<()> {
-    let key = state::network_key();
+    let net = Network::current();
     let mut all = store.topology()?;
     if !cached {
         let session = Session::new()?;
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-        let mut new = topology::scan(&session, hosts, speed_test, now);
+        let mut new = topology::scan(&session, hosts, speed_test, now, &net);
         // Skipping the speed test should not forget earlier measurements.
-        if let (false, Some(old)) = (speed_test, all.networks.get(&key)) {
+        if let (false, Some(old)) = (speed_test, all.adopt(&net)) {
             for (n, r) in &mut new.reached {
                 if let Some(o) = old.reached.get(n).filter(|o| o.via == r.via) {
                     (r.up_bps, r.down_bps) = (o.up_bps, o.down_bps);
                 }
             }
         }
-        all.networks.insert(key.clone(), new);
+        all.networks.insert(net.key(), new);
         store.save_topology(&all)?;
     }
-    print_scan(
-        all.networks
-            .get(&key)
-            .context("no saved scan for this network")?,
-    );
+    let saved = all.adopt(&net).context("no saved scan for this network")?;
+    println!("Network: {}", net.name());
+    if saved.gateway.is_some() && saved.gateway != net.gateway {
+        println!("Measured behind a different gateway; scan again if speeds look wrong.");
+    }
+    println!();
+    print_scan(saved);
     Ok(())
 }
 
@@ -430,7 +432,7 @@ fn make_plan(
     let (root, eval_secs) = evaluated?;
     eprintln!("comparing stores ...");
 
-    let scan = store.topology()?.networks.remove(&state::network_key());
+    let scan = store.topology()?.adopt(&Network::current()).cloned();
     let mut ruled_out: Vec<(HostName, String)> = Vec::new();
     let mut ready = Vec::new();
     for (n, r) in probes {

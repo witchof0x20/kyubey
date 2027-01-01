@@ -4,7 +4,8 @@ use kyubey::{
     drv::Drv,
     hosts::{Cores, HostsFile},
     probe::Probe,
-    topology::parse_peers,
+    state::{Network, iwd_ssid},
+    topology::{Scan, Topology, parse_peers},
     trust::{TrustDb, parse_selection},
     types::{HostName, SshDest, StorePath},
 };
@@ -168,4 +169,50 @@ fn trust_is_per_project() {
     assert!(db.get("git+file:///a").unwrap().contains(&birch));
     assert!(db.get("git+file:///b").is_none());
     assert_eq!(TrustDb::parse(&db.to_toml().unwrap()).unwrap(), db);
+}
+
+#[test]
+fn ssid_comes_from_the_interface_in_use() {
+    let net = |name: &str, dev: &str, on: bool| {
+        serde_json::json!({"net.connman.iwd.Network": {
+            "Name": {"type": "s", "data": name},
+            "Connected": {"type": "b", "data": on},
+            "Device": {"type": "o", "data": dev},
+        }})
+    };
+    let dev = |name: &str| serde_json::json!({"net.connman.iwd.Device": {"Name": {"type": "s", "data": name}}});
+    let reply = serde_json::json!({"type": "a{oa{sa{sv}}}", "data": [{
+        "/0": dev("wlan0"), "/1": dev("wlan1"),
+        "/0/a": net("old", "/0", false), "/0/b": net("home", "/0", true),
+        "/1/a": net("other", "/1", true),
+    }]});
+    assert_eq!(iwd_ssid(&reply, "wlan0").as_deref(), Some("home"));
+    assert_eq!(iwd_ssid(&reply, "wlan1").as_deref(), Some("other"));
+    assert_eq!(iwd_ssid(&reply, "wlan2"), None);
+    assert_eq!(iwd_ssid(&serde_json::json!({}), "wlan0"), None);
+}
+
+#[test]
+fn one_scan_per_ssid() {
+    let wifi = |gw: &str| Network {
+        ssid: Some("home".into()),
+        gateway: Some(gw.into()),
+    };
+    let wired = Network {
+        ssid: None,
+        gateway: Some("gw1".into()),
+    };
+    assert_eq!(wifi("gw1").key(), wifi("gw2").key());
+    assert_ne!(wifi("gw1").key(), wired.key());
+
+    // Scans saved before SSIDs were recorded are keyed by gateway.
+    let old = r#"{"networks":{"gw1":{"scanned_at":1,"reached":{},"links":{}}}}"#;
+    let mut t: Topology = serde_json::from_str(old).unwrap();
+    assert!(t.adopt(&wifi("gw2")).is_none());
+    assert_eq!(
+        t.adopt(&wifi("gw1")).map(|s: &mut Scan| s.scanned_at),
+        Some(1)
+    );
+    assert_eq!(t.networks.keys().collect::<Vec<_>>(), [&wifi("x").key()]);
+    assert!(t.adopt(&wifi("gw2")).is_some());
 }
