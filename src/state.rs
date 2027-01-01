@@ -107,11 +107,12 @@ impl Store {
     }
 }
 
-/// The network this machine is on. Wi-Fi is identified by SSID, so roaming
-/// between access points and subnets keeps one scan; wired by its gateway.
+/// The network this machine is on.
 #[derive(Clone, Debug)]
 pub struct Network {
     pub ssid: Option<String>,
+    /// The access point's MAC.
+    pub bssid: Option<String>,
     /// Interface, address and MAC of the default gateway.
     pub gateway: Option<String>,
 }
@@ -121,10 +122,11 @@ impl Network {
         let Some((dev, gateway)) = default_route() else {
             return Self {
                 ssid: None,
+                bssid: None,
                 gateway: None,
             };
         };
-        let ssid = query(Command::new("busctl").args([
+        let (ssid, bssid) = query(Command::new("busctl").args([
             "--json=short",
             "call",
             "net.connman.iwd",
@@ -132,24 +134,32 @@ impl Network {
             "org.freedesktop.DBus.ObjectManager",
             "GetManagedObjects",
         ]))
-        .and_then(|v| iwd_ssid(&v, &dev));
+        .and_then(|v| iwd_wifi(&v, &dev))
+        .map_or((None, None), |(s, b)| (Some(s), b));
         Self {
             ssid,
+            bssid,
             gateway: Some(gateway),
         }
     }
 
+    /// As specific as we can be: one access point, or one wired gateway.
     pub fn key(&self) -> String {
-        match (&self.ssid, &self.gateway) {
-            (Some(s), _) => format!("wifi {s}"),
-            (None, Some(g)) => g.clone(),
-            (None, None) => "unknown".into(),
+        match (&self.ssid, &self.bssid, &self.gateway) {
+            (Some(s), Some(b), _) => format!("wifi {b} {s}"),
+            (Some(s), None, _) => format!("wifi {s}"),
+            (None, _, Some(g)) => g.clone(),
+            (None, _, None) => "unknown".into(),
         }
     }
 
     /// For display. An SSID is chosen by strangers, so escape control characters.
     pub fn name(&self) -> String {
-        self.key().escape_debug().to_string()
+        match (&self.ssid, &self.bssid) {
+            (Some(s), Some(b)) => format!("{} (access point {b})", s.escape_debug()),
+            (Some(s), None) => s.escape_debug().to_string(),
+            _ => self.key().escape_debug().to_string(),
+        }
     }
 }
 
@@ -157,11 +167,11 @@ fn query(cmd: &mut Command) -> Option<Value> {
     serde_json::from_slice(&cmd.output().ok()?.stdout).ok()
 }
 
-/// The SSID that interface `dev` is connected to, from iwd's object tree.
-pub fn iwd_ssid(reply: &Value, dev: &str) -> Option<String> {
+/// The SSID and access point interface `dev` is using, from iwd's object tree.
+pub fn iwd_wifi(reply: &Value, dev: &str) -> Option<(String, Option<String>)> {
     let objects = reply.get("data")?.get(0)?.as_object()?;
     let prop = |o: &Value, iface: &str, name: &str| o.get(iface)?.get(name)?.get("data").cloned();
-    let (path, _) = objects.iter().find(|(_, o)| {
+    let (path, device) = objects.iter().find(|(_, o)| {
         prop(o, "net.connman.iwd.Device", "Name").is_some_and(|n| n.as_str() == Some(dev))
     })?;
     let network = "net.connman.iwd.Network";
@@ -169,7 +179,23 @@ pub fn iwd_ssid(reply: &Value, dev: &str) -> Option<String> {
         prop(o, network, "Connected") == Some(Value::Bool(true))
             && prop(o, network, "Device").is_some_and(|d| d.as_str() == Some(path))
     })?;
-    Some(prop(connected, network, "Name")?.as_str()?.to_string())
+    let ssid = prop(connected, network, "Name")?.as_str()?.to_string();
+    let mac_ok = |m: &String| {
+        m.len() == 17
+            && m.bytes().enumerate().all(|(i, b)| {
+                if i % 3 == 2 {
+                    b == b':'
+                } else {
+                    b.is_ascii_hexdigit()
+                }
+            })
+    };
+    let bssid = prop(device, "net.connman.iwd.Station", "ConnectedAccessPoint")
+        .and_then(|ap| objects.get(ap.as_str()?))
+        .and_then(|ap| prop(ap, "net.connman.iwd.BasicServiceSet", "Address"))
+        .and_then(|a| Some(a.as_str()?.to_ascii_lowercase()))
+        .filter(mac_ok);
+    Some((ssid, bssid))
 }
 
 fn default_route() -> Option<(String, String)> {

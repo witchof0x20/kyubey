@@ -1,7 +1,7 @@
 use kyubey::{
     cores::split,
     history::History,
-    machines::{Machine, Req, choose, parse_list},
+    machines::{Machine, Req, choose, configured, parse_list},
     run::{Mode, activation, build_args, shell_quote},
     types::{HostName, StorePath},
 };
@@ -148,4 +148,38 @@ fn history_learns_a_ratio() {
     assert_eq!(h.correction(&host("b")), 1.0, "too short to mean anything");
     h.record(host("b"), 100.0, 1e9, 0);
     assert!(h.correction(&host("b")) <= 20.0);
+}
+
+#[test]
+fn builders_are_what_nix_says_they_are() {
+    let names = [
+        (
+            host("birch"),
+            ["birch".to_string(), "birch.lan".into()].into(),
+        ),
+        (host("vm"), ["vm-builder".to_string()].into()),
+        (host("aspen"), ["aspen".to_string()].into()),
+    ]
+    .into();
+    let lists = [
+        (host("laptop"), parse_list(&format!("{VM};{BIRCH}"))),
+        (
+            host("aspen"),
+            parse_list("ssh://birch x86_64-linux;ssh://stranger x86_64-linux"),
+        ),
+        (host("birch"), parse_list("ssh://birch.lan x86_64-linux")),
+    ];
+    let found = configured(&names, &lists);
+    assert_eq!(
+        found.keys().map(|h| h.as_str()).collect::<Vec<_>>(),
+        ["birch", "vm"]
+    );
+    let birch = &found[&host("birch")];
+    let on: Vec<_> = birch.on.iter().map(|h| h.as_str()).collect();
+    assert_eq!(
+        on,
+        ["aspen", "laptop"],
+        "a host listing itself does not count"
+    );
+    assert!(birch.systems.contains("i686-linux"));
 }

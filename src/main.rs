@@ -4,9 +4,9 @@ use kyubey::{
     config::Config,
     cores,
     exec::{Remote, Session, endpoint},
-    gather::{Closure, Graph, Need},
+    gather::{self, Closure, Graph, Need},
     hosts::{self, Cores, HostsFile, Kind},
-    machines::{self, Machine, Req},
+    machines::{self, Configured, Machine, Req},
     nix::{self, Flake, Target},
     plan::{self, Candidate, Decision, Plan},
     probe::{self, Probe},
@@ -22,6 +22,7 @@ use std::{
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     process::Command,
+    sync::Mutex,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -147,25 +148,42 @@ fn main() -> Result<()> {
         Cmd::Hosts => show_hosts(&load_hosts()?, &store),
         Cmd::Scan { no_speed, cached } => scan(&load_hosts()?, &store, !no_speed, cached),
         Cmd::Trust { flake, set } => {
-            let session = Session::new()?;
             let hosts = load_hosts()?;
             let url = nix::flake(&flake)?.url;
             let mut db = store.trust()?;
-            let chosen = match set.as_deref() {
-                None => ask_trust(&url, &hosts, session.local_name())?,
-                Some("none") => BTreeSet::new(),
-                Some(s) => s
-                    .split(',')
-                    .map(|w| {
+            match set.as_deref() {
+                None => {
+                    let session = Session::new()?;
+                    let known = Builders::find(&hosts, &probe_all(&session, &hosts));
+                    let mut offer: BTreeMap<_, _> = known
+                        .configured
+                        .iter()
+                        .map(|(h, c)| (h.clone(), Builders::describe(c)))
+                        .collect();
+                    for h in db.trusted(&url) {
+                        offer.entry(h.clone()).or_insert("trusted earlier".into());
+                    }
+                    offer.remove(session.local_name());
+                    if offer.is_empty() {
+                        println!(
+                            "no reachable machine has a builder configured that is in the hosts file"
+                        );
+                    } else {
+                        ask_trust(&url, &offer, &mut db)?;
+                    }
+                }
+                Some(s) => {
+                    let mut answers: BTreeMap<_, _> =
+                        hosts.hosts.keys().map(|h| (h.clone(), false)).collect();
+                    for w in s.split(',').filter(|_| s != "none") {
                         let n = HostName::try_from(w.trim().to_string())?;
-                        if !hosts.hosts.contains_key(&n) {
-                            bail!("{n} is not in the hosts file");
-                        }
-                        Ok(n)
-                    })
-                    .collect::<Result<_>>()?,
-            };
-            db.set(&url, chosen);
+                        *answers
+                            .get_mut(&n)
+                            .with_context(|| format!("{n} is not in the hosts file"))? = true;
+                    }
+                    db.decide(&url, answers);
+                }
+            }
             store.save_trust(&db)?;
             print_trust(&url, &db);
             Ok(())
@@ -302,7 +320,7 @@ fn probe_all(session: &Session, hosts: &HostsFile) -> BTreeMap<HostName, Result<
 
 fn show_hosts(hosts: &HostsFile, store: &Store) -> Result<()> {
     let session = Session::new()?;
-    let scan = store.topology()?.adopt(&Network::current()).cloned();
+    let scan = store.topology()?.find(&Network::current()).map(|f| f.scan);
     println!(
         "{:<18} {:<15} {:>5} {:>6} {:>5} {:>7} {:>8} {:>7} {:>9} {:>9}",
         "HOST", "SYSTEM", "CORES", "LOAD", "IDLE", "MAY USE", "DISK", "POWER", "UP", "DOWN"
@@ -341,23 +359,25 @@ fn scan(hosts: &HostsFile, store: &Store, speed_test: bool, cached: bool) -> Res
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
         let mut new = topology::scan(&session, hosts, speed_test, now, &net);
         // Skipping the speed test should not forget earlier measurements.
-        if let (false, Some(old)) = (speed_test, all.adopt(&net)) {
+        if let (false, Some(old)) = (speed_test, all.networks.get(&net.key())) {
             for (n, r) in &mut new.reached {
                 if let Some(o) = old.reached.get(n).filter(|o| o.via == r.via) {
                     (r.up_bps, r.down_bps) = (o.up_bps, o.down_bps);
                 }
             }
         }
-        all.networks.insert(net.key(), new);
+        all.save(&net, new);
         store.save_topology(&all)?;
     }
-    let saved = all.adopt(&net).context("no saved scan for this network")?;
+    let saved = all.find(&net).context("no saved scan for this network")?;
     println!("Network: {}", net.name());
-    if saved.gateway.is_some() && saved.gateway != net.gateway {
-        println!("Measured behind a different gateway; scan again if speeds look wrong.");
+    if !saved.exact {
+        println!(
+            "This access point has not been scanned; using the latest scan for the same Wi-Fi."
+        );
     }
     println!();
-    print_scan(saved);
+    print_scan(&saved.scan);
     Ok(())
 }
 
@@ -398,34 +418,87 @@ fn print_scan(s: &Scan) {
     }
 }
 
-fn ask_trust(url: &str, hosts: &HostsFile, local: &HostName) -> Result<BTreeSet<HostName>> {
-    let names: Vec<_> = hosts.hosts.keys().filter(|n| *n != local).collect();
+type Probes = BTreeMap<HostName, Result<(Remote, Probe)>>;
+
+/// Builders as Nix is configured to use them, on every machine we can reach.
+struct Builders {
+    /// What each host is called in builder entries.
+    names: BTreeMap<HostName, BTreeSet<String>>,
+    configured: BTreeMap<HostName, Configured>,
+}
+
+impl Builders {
+    fn find(hosts: &HostsFile, probes: &Probes) -> Self {
+        let names = hosts
+            .hosts
+            .iter()
+            .map(|(n, h)| {
+                let addresses = h
+                    .ssh
+                    .iter()
+                    .filter_map(|d| endpoint(d).ok())
+                    .filter(|e| !e.jumped);
+                let aliases = h.ssh.iter().map(|d| d.as_str().to_string());
+                (
+                    n.clone(),
+                    aliases.chain(addresses.map(|e| e.address.into())).collect(),
+                )
+            })
+            .collect();
+        let lists: Vec<_> = probes
+            .iter()
+            .filter_map(|(n, r)| {
+                Some((
+                    n.clone(),
+                    machines::parse_list(&r.as_ref().ok()?.1.builders),
+                ))
+            })
+            .collect();
+        Self {
+            configured: machines::configured(&names, &lists),
+            names,
+        }
+    }
+
+    fn describe(c: &Configured) -> String {
+        let on: Vec<_> = c.on.iter().map(HostName::as_str).collect();
+        let systems: Vec<_> = c.systems.iter().map(String::as_str).collect();
+        format!("{}; builder for {}", systems.join(", "), on.join(", "))
+    }
+}
+
+/// Ask about `offer` (host, why it is a candidate) and record every answer.
+fn ask_trust(url: &str, offer: &BTreeMap<HostName, String>, db: &mut TrustDb) -> Result<()> {
+    let names: Vec<_> = offer.keys().map(HostName::as_str).collect();
     if !std::io::stdin().is_terminal() {
         bail!(
-            "no builders chosen yet for {url}; run `kyubey trust`, or `kyubey trust --set HOST,...`"
+            "not decided whether {} may build for {url}; run `kyubey trust`, or `kyubey trust --set HOST,...`",
+            names.join(", ")
         );
     }
     println!("Which hosts may build for {url}?");
     println!("A builder sees the project's sources and could tamper with the results.");
-    for (i, n) in names.iter().enumerate() {
-        println!("  {}) {n}", i + 1);
+    for (i, (n, why)) in offer.iter().enumerate() {
+        println!("  {}) {n}  ({why})", i + 1);
     }
     loop {
         let line = ask("Numbers separated by commas, \"all\" or \"none\": ")?;
-        match parse_selection(&line, names.len()) {
-            Ok(v) => return Ok(v.into_iter().map(|i| names[i].clone()).collect()),
+        match parse_selection(&line, offer.len()) {
+            Ok(v) => {
+                let answers = offer
+                    .keys()
+                    .enumerate()
+                    .map(|(i, n)| (n.clone(), v.contains(&i)));
+                db.decide(url, answers);
+                return Ok(());
+            }
             Err(e) => println!("{e}"),
         }
     }
 }
 
 fn print_trust(url: &str, db: &TrustDb) {
-    let names: Vec<_> = db
-        .get(url)
-        .into_iter()
-        .flatten()
-        .map(HostName::as_str)
-        .collect();
+    let names: Vec<_> = db.trusted(url).into_iter().map(HostName::as_str).collect();
     let list = if names.is_empty() {
         "this machine only".into()
     } else {
@@ -456,6 +529,8 @@ struct Prepared {
     links: BTreeMap<HostName, BTreeMap<HostName, Link>>,
     ruled_out: Vec<(HostName, String)>,
     untrusted: Vec<HostName>,
+    /// Untrusted builders that could do something the others cannot.
+    could_help: BTreeSet<(HostName, String)>,
 }
 
 fn prepare(
@@ -489,73 +564,81 @@ fn prepare(
     };
     let flake = nix::flake(&flake_ref)?;
 
-    let mut db = store.trust()?;
-    if db.get(&flake.url).is_none() {
-        let chosen = ask_trust(&flake.url, hosts, &local)?;
-        db.set(&flake.url, chosen);
-        store.save_trust(&db)?;
-    }
-    let trusted = db.get(&flake.url).context("trust was just saved")?;
-    if let Some(h) = &on
-        && *h != local
-        && !trusted.contains(h)
-    {
-        bail!(
-            "{h} is not trusted to build {}; see `kyubey trust`",
-            flake.url
-        );
-    }
-    let usable = HostsFile {
-        hosts: hosts
-            .hosts
-            .iter()
-            .filter(|(n, _)| trusted.contains(n))
-            .map(|(n, h)| (n.clone(), h.clone()))
-            .collect(),
-    };
-
     eprintln!("evaluating {installable} ...");
     let (probes, evaluated) = std::thread::scope(|s| {
-        let probes = s.spawn(|| probe_all(&session, &usable));
+        let probes = s.spawn(|| probe_all(&session, hosts));
         let start = Instant::now();
         let root =
             nix::eval(&Remote::Local, &installable).map(|r| (r, start.elapsed().as_secs_f64()));
         (probes.join().expect("probe panicked"), root)
     });
     let (target, eval_secs) = evaluated?;
+    let system = gather::read_drv(&target.drv_path)?.system;
+
+    // Nix's own configuration says what is a builder; we only choose among
+    // those, this machine and the machine being switched.
+    let builders = Builders::find(hosts, &probes);
+    let mut offer: BTreeMap<HostName, String> = BTreeMap::new();
+    for (h, c) in &builders.configured {
+        offer.insert(h.clone(), Builders::describe(c));
+    }
+    if hosts.hosts.contains_key(&destination) {
+        offer.insert(destination.clone(), "the machine being switched".into());
+    }
+    offer.remove(&local);
+    if let Some(h) = &on
+        && *h != local
+        && !offer.contains_key(h)
+    {
+        bail!("{h} is not a builder: no reachable machine has it in nix.buildMachines");
+    }
+    // Leave out other architectures, unless it was asked for by name.
+    offer.retain(|h, _| {
+        on.as_ref() == Some(h)
+            || match &probes[h] {
+                Ok((_, p)) => p.supports_system(&system),
+                Err(_) => builders
+                    .configured
+                    .get(h)
+                    .is_none_or(|c| c.systems.contains(&system)),
+            }
+    });
+    let mut db = store.trust()?;
+    let undecided: BTreeMap<_, _> = offer
+        .iter()
+        .filter(|(h, _)| !db.decided(&flake.url, h))
+        .map(|(h, w)| (h.clone(), w.clone()))
+        .collect();
+    if !undecided.is_empty() {
+        ask_trust(&flake.url, &undecided, &mut db)?;
+        store.save_trust(&db)?;
+    }
+    let trusts = |h: &HostName| *h == local || db.trusts(&flake.url, h);
+    if let Some(h) = &on
+        && !trusts(h)
+    {
+        bail!(
+            "{h} is not trusted to build {}; see `kyubey trust`",
+            flake.url
+        );
+    }
     eprintln!("comparing stores ...");
 
-    let scan = store.topology()?.adopt(&Network::current()).cloned();
+    let scan = store.topology()?.find(&Network::current()).map(|f| f.scan);
     let mut ruled_out: Vec<(HostName, String)> = Vec::new();
     let mut ready = Vec::new();
     for (n, r) in probes {
+        if (n != local && !offer.contains_key(&n))
+            || !trusts(&n)
+            || on.as_ref().is_some_and(|o| *o != n)
+        {
+            continue;
+        }
         match r {
             Ok((r, p)) => ready.push((n, r, p)),
             Err(e) => ruled_out.push((n, format!("unreachable: {}", last_line(&e)))),
         }
     }
-    // A second machine can only help through an entry in the builder's own Nix
-    // configuration, which is where its keys are. Nix cannot pass a core limit
-    // along to it, so hosts with one are left out.
-    let helper_hosts: Vec<(HostName, BTreeSet<String>)> = ready
-        .iter()
-        .filter_map(|(n, _, _)| Some((n, hosts.hosts.get(n)?)))
-        .filter(|(_, h)| h.cores == Cores::Nix)
-        .map(|(n, h)| {
-            let addresses = h
-                .ssh
-                .iter()
-                .filter_map(|d| endpoint(d).ok())
-                .filter(|e| !e.jumped);
-            let names = h.ssh.iter().map(|d| d.as_str().to_string());
-            (
-                n.clone(),
-                names.chain(addresses.map(|e| e.address.into())).collect(),
-            )
-        })
-        .collect();
-    // Comparing stores with every host is the slow part; skip those --on rules out.
-    ready.retain(|(n, _, _)| on.as_ref().is_none_or(|o| o == n));
     ready.retain(|(n, _, p)| {
         let ok = p.trusted_user || p.builders.is_empty();
         if !ok {
@@ -564,20 +647,40 @@ fn prepare(
         }
         ok
     });
+    // A second machine can only help through an entry in the builder's own Nix
+    // configuration, which is where its keys are. Nix cannot pass a core limit
+    // along to it, so hosts with one are left out.
     let entries: Vec<Vec<(HostName, Machine)>> = ready
         .iter()
         .map(|(n, _, p)| {
             machines::parse_list(&p.builders)
                 .into_iter()
                 .filter_map(|m| {
-                    let (h, _) = helper_hosts.iter().find(|(_, a)| a.contains(&m.host))?;
-                    (h != n).then(|| (h.clone(), m))
+                    let (h, _) = builders.names.iter().find(|(_, a)| a.contains(&m.host))?;
+                    (h != n && hosts.hosts[h].cores == Cores::Nix).then(|| (h.clone(), m))
                 })
                 .collect()
         })
         .collect();
-    let able =
-        |i: usize, r: &Req| r.met_by(&ready[i].2) || entries[i].iter().any(|(_, m)| m.covers(r));
+    // Split off entries the project does not trust, to name them if needed.
+    let (entries, withheld): (Vec<Vec<_>>, Vec<Vec<_>>) = entries
+        .into_iter()
+        .map(|v| {
+            v.into_iter()
+                .partition(|(h, _): &(HostName, Machine)| trusts(h))
+        })
+        .unzip();
+    let could_help = Mutex::new(BTreeSet::new());
+    let able = |i: usize, r: &Req| {
+        let covers = |v: &[(HostName, Machine)]| v.iter().any(|(_, m)| m.covers(r));
+        let ok = r.met_by(&ready[i].2) || covers(&entries[i]);
+        if !ok {
+            let others = withheld[i].iter().filter(|(_, m)| m.covers(r));
+            let mut found = could_help.lock().expect("graph walk panicked");
+            found.extend(others.map(|(h, _)| (h.clone(), r.to_string())));
+        }
+        ok
+    };
     let remotes: Vec<&Remote> = ready.iter().map(|(_, r, _)| r).collect();
     let (graph, transfers) = std::thread::scope(|s| {
         let graph = s.spawn(|| Graph::load(&target, &remotes, able));
@@ -666,12 +769,7 @@ fn prepare(
     }
 
     let remotes = ready.into_iter().map(|(n, r, _)| (n, r)).collect();
-    let untrusted = hosts
-        .hosts
-        .keys()
-        .filter(|n| **n != local && !trusted.contains(n))
-        .cloned()
-        .collect();
+    let untrusted = offer.into_keys().filter(|n| !trusts(n)).collect();
     Ok(Prepared {
         plans: plan::rank(candidates, cfg),
         links: scan.map(|s| s.links).unwrap_or_default(),
@@ -687,6 +785,7 @@ fn prepare(
         remotes,
         ruled_out,
         untrusted,
+        could_help: could_help.into_inner().expect("graph walk panicked"),
     })
 }
 
@@ -773,6 +872,9 @@ impl Prepared {
         if !self.untrusted.is_empty() {
             let v: Vec<_> = self.untrusted.iter().map(HostName::as_str).collect();
             println!("not trusted for this project: {}", v.join(", "));
+        }
+        for (h, what) in &self.could_help {
+            println!("{h} could build the {what} parts; allow it with `kyubey trust`");
         }
     }
 

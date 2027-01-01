@@ -4,7 +4,7 @@ use kyubey::{
     drv::Drv,
     hosts::{Cores, HostsFile},
     probe::Probe,
-    state::{Network, iwd_ssid},
+    state::{Network, iwd_wifi},
     topology::{Scan, Topology, parse_peers},
     trust::{TrustDb, parse_selection},
     types::{HostName, SshDest, StorePath},
@@ -164,15 +164,26 @@ fn trust_selection() {
 #[test]
 fn trust_is_per_project() {
     let mut db = TrustDb::default();
-    let birch = HostName::try_from("birch".to_string()).unwrap();
-    db.set("git+file:///a", [birch.clone()].into());
-    assert!(db.get("git+file:///a").unwrap().contains(&birch));
-    assert!(db.get("git+file:///b").is_none());
+    let host = |n: &str| HostName::try_from(n.to_string()).unwrap();
+    db.decide(
+        "git+file:///a",
+        [(host("birch"), true), (host("aspen"), false)],
+    );
+    assert!(db.trusts("git+file:///a", &host("birch")));
+    assert!(!db.trusts("git+file:///a", &host("aspen")));
+    assert!(!db.trusts("git+file:///b", &host("birch")));
+    // A declined host is not asked about again; a new one is.
+    assert!(db.decided("git+file:///a", &host("aspen")));
+    assert!(!db.decided("git+file:///a", &host("vm")));
     assert_eq!(TrustDb::parse(&db.to_toml().unwrap()).unwrap(), db);
+    // The first version stored only the hosts that were trusted.
+    let old = TrustDb::parse("[projects]\n\"git+file:///a\" = [\"birch\"]\n").unwrap();
+    assert!(old.trusts("git+file:///a", &host("birch")));
+    assert!(!old.decided("git+file:///a", &host("aspen")));
 }
 
 #[test]
-fn ssid_comes_from_the_interface_in_use() {
+fn wifi_comes_from_the_interface_in_use() {
     let net = |name: &str, dev: &str, on: bool| {
         serde_json::json!({"net.connman.iwd.Network": {
             "Name": {"type": "s", "data": name},
@@ -180,39 +191,84 @@ fn ssid_comes_from_the_interface_in_use() {
             "Device": {"type": "o", "data": dev},
         }})
     };
-    let dev = |name: &str| serde_json::json!({"net.connman.iwd.Device": {"Name": {"type": "s", "data": name}}});
+    let dev = |name: &str, ap: &str| {
+        serde_json::json!({
+            "net.connman.iwd.Device": {"Name": {"type": "s", "data": name}},
+            "net.connman.iwd.Station": {"ConnectedAccessPoint": {"type": "o", "data": ap}},
+        })
+    };
+    let ap = |mac: &str| serde_json::json!({"net.connman.iwd.BasicServiceSet": {"Address": {"type": "s", "data": mac}}});
     let reply = serde_json::json!({"type": "a{oa{sa{sv}}}", "data": [{
-        "/0": dev("wlan0"), "/1": dev("wlan1"),
+        "/0": dev("wlan0", "/0/b/1"), "/1": dev("wlan1", "/1/a/1"),
         "/0/a": net("old", "/0", false), "/0/b": net("home", "/0", true),
-        "/1/a": net("other", "/1", true),
+        "/0/b/1": ap("02:00:00:00:00:01"), "/0/b/2": ap("02:00:00:00:00:02"),
+        "/1/a": net("other", "/1", true), "/1/a/1": ap("nonsense"),
     }]});
-    assert_eq!(iwd_ssid(&reply, "wlan0").as_deref(), Some("home"));
-    assert_eq!(iwd_ssid(&reply, "wlan1").as_deref(), Some("other"));
-    assert_eq!(iwd_ssid(&reply, "wlan2"), None);
-    assert_eq!(iwd_ssid(&serde_json::json!({}), "wlan0"), None);
+    let home = ("home".to_string(), Some("02:00:00:00:00:01".to_string()));
+    assert_eq!(iwd_wifi(&reply, "wlan0"), Some(home));
+    assert_eq!(iwd_wifi(&reply, "wlan1"), Some(("other".into(), None)));
+    assert_eq!(iwd_wifi(&reply, "wlan2"), None);
+    assert_eq!(iwd_wifi(&serde_json::json!({}), "wlan0"), None);
+}
+
+fn wifi(ssid: &str, ap: &str) -> Network {
+    Network {
+        ssid: Some(ssid.into()),
+        bssid: Some(ap.into()),
+        gateway: Some("gw1".into()),
+    }
+}
+
+fn scan(net: &Network, at: u64, birch: Option<f64>) -> Scan {
+    let reach = serde_json::json!({"via": "birch", "up_bps": birch, "down_bps": 1.0});
+    let mut s: Scan = serde_json::from_value(
+        serde_json::json!({"scanned_at": at, "reached": {"birch": reach}, "links": {}}),
+    )
+    .unwrap();
+    s.measured_on(net);
+    s
 }
 
 #[test]
-fn one_scan_per_ssid() {
-    let wifi = |gw: &str| Network {
-        ssid: Some("home".into()),
-        gateway: Some(gw.into()),
+fn most_specific_scan_wins() {
+    let mut t = Topology::default();
+    let up = |t: &Topology, n: &Network| {
+        let f = t.find(n)?;
+        Some((f.exact, f.scan.reached.values().next().unwrap().up_bps))
     };
+    assert!(up(&t, &wifi("home", "a")).is_none());
+    for (ap, at, bps) in [
+        ("a", 1, Some(10.0)),
+        ("b", 3, Some(30.0)),
+        ("c", 2, Some(20.0)),
+    ] {
+        t.save(&wifi("home", ap), scan(&wifi("home", ap), at, bps));
+    }
+    assert_eq!(up(&t, &wifi("home", "a")), Some((true, Some(10.0))));
+    // No data for this access point: the newest scan of the same name.
+    assert_eq!(up(&t, &wifi("home", "z")), Some((false, Some(30.0))));
+    assert!(up(&t, &wifi("cafe", "a")).is_none());
+    // An access point scanned without a speed borrows only the speed.
+    t.save(&wifi("home", "d"), scan(&wifi("home", "d"), 9, None));
+    assert_eq!(up(&t, &wifi("home", "d")), Some((true, Some(30.0))));
+    // ... and lends nothing it does not have.
+    assert_eq!(up(&t, &wifi("home", "z")), Some((false, Some(30.0))));
+}
+
+#[test]
+fn older_scans_still_count_for_their_network() {
+    for key in ["gw1", "wifi home"] {
+        let text =
+            format!(r#"{{"networks":{{"{key}":{{"scanned_at":1,"reached":{{}},"links":{{}}}}}}}}"#);
+        let t: Topology = serde_json::from_str(&text).unwrap();
+        assert!(!t.find(&wifi("home", "a")).unwrap().exact, "{key}");
+    }
     let wired = Network {
         ssid: None,
+        bssid: None,
         gateway: Some("gw1".into()),
     };
-    assert_eq!(wifi("gw1").key(), wifi("gw2").key());
-    assert_ne!(wifi("gw1").key(), wired.key());
-
-    // Scans saved before SSIDs were recorded are keyed by gateway.
-    let old = r#"{"networks":{"gw1":{"scanned_at":1,"reached":{},"links":{}}}}"#;
-    let mut t: Topology = serde_json::from_str(old).unwrap();
-    assert!(t.adopt(&wifi("gw2")).is_none());
-    assert_eq!(
-        t.adopt(&wifi("gw1")).map(|s: &mut Scan| s.scanned_at),
-        Some(1)
-    );
-    assert_eq!(t.networks.keys().collect::<Vec<_>>(), [&wifi("x").key()]);
-    assert!(t.adopt(&wifi("gw2")).is_some());
+    let mut t = Topology::default();
+    t.save(&wired, scan(&wired, 1, None));
+    assert!(t.find(&wired).unwrap().exact);
 }

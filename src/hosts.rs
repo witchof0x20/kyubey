@@ -8,6 +8,9 @@ pub const FILE_NAME: &str = ".kyubey-hosts.toml";
 
 pub const TEMPLATE: &str = r#"# Machines kyubey may use. This file describes your network: keep it out of git.
 #
+# Listing a host here does not make it a builder. Builders are this machine, the
+# machine being switched, and hosts that an active nix.buildMachines mentions.
+#
 # [hosts.NAME]            NAME should match the host's nixosConfigurations name.
 # ssh = ["a", "b"]        ssh destinations, tried in order.
 # kind = "nixos"          "nixos" (default), "darwin", or "builder" (never a switch target).

@@ -6,7 +6,9 @@ different architectures, links, power and trust, then does it.
 ```
 kyubey init [DIR]            create .kyubey-hosts.toml and gitignore it
 kyubey scan                  measure links between hosts, and our speed to them;
-                             saved once per Wi-Fi name or wired gateway
+                             saved per Wi-Fi access point or wired gateway; an
+                             unknown access point uses the latest scan with the
+                             same Wi-Fi name
 kyubey hosts                 load, idle cores, power, disk, link speed
 kyubey trust [FLAKE]         choose which hosts may build for a project
 kyubey build .#foo           build on the best host, bring the result here
@@ -25,13 +27,22 @@ Times are rough guesses, corrected per host as kyubey records real builds.
 Hosts that the flake lists under `deploy.nodes` are activated with deploy-rs,
 others with `nixos-rebuild` on the host itself. Macs cannot be switched yet.
 
-## System-defined builders
+## Which hosts can build
 
-kyubey turns off `nix.buildMachines` for the builds it runs, so that only hosts
-trusted for the project get work. If the chosen host cannot build something
-itself (another architecture, say), kyubey passes Nix just the entries of that
-host's own `nix.buildMachines` that can, and only for trusted hosts. Nix cannot
-pass a core limit to such a helper, so hosts with `cores` set are never helpers.
+kyubey does not define builders, it only picks from what Nix already has:
+
+- this machine
+- the machine being switched
+- hosts in an active `nix.buildMachines` on any machine it can reach
+
+Being in the hosts file is not enough. Of these, only hosts matching the build's
+system are offered, and only those you trust for the project are used.
+
+For the builds it runs, kyubey overrides `nix.buildMachines` so nothing else gets
+work. If the chosen host cannot build some part itself (another architecture,
+say), it passes Nix just the entries of that host's `nix.buildMachines` that can.
+Nix cannot pass a core limit to such a helper, so hosts with `cores` set are
+never helpers.
 
 ## Where things live
 

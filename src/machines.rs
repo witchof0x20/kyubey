@@ -6,14 +6,14 @@ use crate::{
     types::{Address, HostName},
 };
 use anyhow::{Context, Result, bail};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug)]
 pub struct Machine {
     /// The entry as Nix wrote it, including the key path on that host.
     pub line: String,
     pub host: String,
-    systems: BTreeSet<String>,
+    pub systems: BTreeSet<String>,
     features: BTreeSet<String>,
     mandatory: BTreeSet<String>,
 }
@@ -123,4 +123,33 @@ pub fn choose(
         .filter(|(_, m)| reqs.iter().any(|r| m.covers(r)))
         .cloned()
         .collect())
+}
+
+/// A known host that some machine's Nix already uses as a builder.
+#[derive(Debug, Default)]
+pub struct Configured {
+    pub on: BTreeSet<HostName>,
+    pub systems: BTreeSet<String>,
+}
+
+/// Which known hosts are builders according to Nix. `names` gives the names
+/// and addresses each host goes by; `lists` the active builders on each machine.
+pub fn configured(
+    names: &BTreeMap<HostName, BTreeSet<String>>,
+    lists: &[(HostName, Vec<Machine>)],
+) -> BTreeMap<HostName, Configured> {
+    let mut found: BTreeMap<HostName, Configured> = BTreeMap::new();
+    for (on, list) in lists {
+        for m in list {
+            for (host, _) in names
+                .iter()
+                .filter(|(h, n)| *h != on && n.contains(&m.host))
+            {
+                let c = found.entry(host.clone()).or_default();
+                c.on.insert(on.clone());
+                c.systems.extend(m.systems.iter().cloned());
+            }
+        }
+    }
+    found
 }

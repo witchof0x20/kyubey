@@ -153,7 +153,7 @@ impl Graph {
     }
 }
 
-fn read_drv(p: &StorePath) -> Result<Drv> {
+pub fn read_drv(p: &StorePath) -> Result<Drv> {
     let bytes = std::fs::read(p.as_str()).with_context(|| format!("reading {p}"))?;
     // Only environment values may be non-UTF-8, and those we use are ASCII.
     Drv::parse(&String::from_utf8_lossy(&bytes)).with_context(|| format!("parsing {p}"))

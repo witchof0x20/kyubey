@@ -8,8 +8,30 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TrustDb {
+    /// Hosts that were asked about, and the answer.
     #[serde(default)]
-    projects: BTreeMap<String, BTreeSet<HostName>>,
+    projects: BTreeMap<String, Decisions>,
+}
+
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(from = "Stored")]
+struct Decisions(BTreeMap<HostName, bool>);
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Stored {
+    Answers(BTreeMap<HostName, bool>),
+    /// The first version stored only trusted hosts.
+    Trusted(BTreeSet<HostName>),
+}
+
+impl From<Stored> for Decisions {
+    fn from(s: Stored) -> Self {
+        Self(match s {
+            Stored::Answers(m) => m,
+            Stored::Trusted(v) => v.into_iter().map(|h| (h, true)).collect(),
+        })
+    }
 }
 
 impl TrustDb {
@@ -19,12 +41,25 @@ impl TrustDb {
     pub fn to_toml(&self) -> Result<String> {
         Ok(toml::to_string(self)?)
     }
-    /// `None` means the project has never been asked about.
-    pub fn get(&self, project: &str) -> Option<&BTreeSet<HostName>> {
-        self.projects.get(project)
+    fn answer(&self, project: &str, host: &HostName) -> Option<bool> {
+        self.projects.get(project)?.0.get(host).copied()
     }
-    pub fn set(&mut self, project: &str, hosts: BTreeSet<HostName>) {
-        self.projects.insert(project.into(), hosts);
+    pub fn trusts(&self, project: &str, host: &HostName) -> bool {
+        self.answer(project, host) == Some(true)
+    }
+    pub fn decided(&self, project: &str, host: &HostName) -> bool {
+        self.answer(project, host).is_some()
+    }
+    pub fn decide(&mut self, project: &str, answers: impl IntoIterator<Item = (HostName, bool)>) {
+        self.projects
+            .entry(project.into())
+            .or_default()
+            .0
+            .extend(answers);
+    }
+    pub fn trusted(&self, project: &str) -> Vec<&HostName> {
+        let all = self.projects.get(project).into_iter().flat_map(|d| &d.0);
+        all.filter(|(_, yes)| **yes).map(|(h, _)| h).collect()
     }
 }
 

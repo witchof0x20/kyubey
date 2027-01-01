@@ -16,19 +16,61 @@ pub struct Topology {
     pub networks: BTreeMap<String, Scan>,
 }
 
+/// What we know about the current network.
+pub struct Found {
+    pub scan: Scan,
+    /// Measured on this very access point or gateway, rather than on another
+    /// access point of the same Wi-Fi network.
+    pub exact: bool,
+}
+
 impl Topology {
-    /// The scan for `net`, re-keying one saved before SSIDs were recorded.
-    pub fn adopt(&mut self, net: &Network) -> Option<&mut Scan> {
+    pub fn save(&mut self, net: &Network, scan: Scan) {
+        self.networks.insert(net.key(), scan);
+    }
+
+    /// The most specific scan for `net`. Speeds it lacks are filled in from
+    /// other access points with the same SSID, newest first.
+    pub fn find(&self, net: &Network) -> Option<Found> {
         let key = net.key();
-        if let Some(gateway) = &net.gateway
-            && *gateway != key
-            && !self.networks.contains_key(&key)
-            && let Some(mut old) = self.networks.remove(gateway)
-        {
-            old.gateway = Some(gateway.clone());
-            self.networks.insert(key.clone(), old);
+        let exact = self.networks.get(&key);
+        let mut others: Vec<&Scan> = Vec::new();
+        if let Some(ssid) = &net.ssid {
+            // Earlier versions keyed scans by SSID alone, or by gateway.
+            let old = [Some(format!("wifi {ssid}")), net.gateway.clone()];
+            others = self
+                .networks
+                .iter()
+                .filter(|(k, s)| {
+                    **k != key
+                        && (s.ssid.as_ref() == Some(ssid) || old.contains(&Some((*k).clone())))
+                })
+                .map(|(_, s)| s)
+                .collect();
+            others.sort_by_key(|s| std::cmp::Reverse(s.scanned_at));
         }
-        self.networks.get_mut(&key)
+        let mut found = exact.into_iter().chain(others);
+        let mut scan = found.next()?.clone();
+        for other in found {
+            for (n, r) in &mut scan.reached {
+                if let Some(o) = other.reached.get(n).filter(|o| o.via == r.via) {
+                    r.up_bps = r.up_bps.or(o.up_bps);
+                    r.down_bps = r.down_bps.or(o.down_bps);
+                }
+            }
+        }
+        Some(Found {
+            scan,
+            exact: exact.is_some(),
+        })
+    }
+}
+
+impl Scan {
+    pub fn measured_on(&mut self, net: &Network) {
+        self.ssid = net.ssid.clone();
+        self.bssid = net.bssid.clone();
+        self.gateway = net.gateway.clone();
     }
 }
 
@@ -36,7 +78,10 @@ impl Topology {
 #[serde(deny_unknown_fields)]
 pub struct Scan {
     pub scanned_at: u64,
-    /// Where it was measured: unrelated networks can share an SSID.
+    #[serde(default)]
+    pub ssid: Option<String>,
+    #[serde(default)]
+    pub bssid: Option<String>,
     #[serde(default)]
     pub gateway: Option<String>,
     /// Hosts this machine reached.
@@ -226,6 +271,8 @@ pub fn scan(session: &Session, hosts: &HostsFile, speed: bool, now: u64, net: &N
     }
     Scan {
         scanned_at: now,
+        ssid: net.ssid.clone(),
+        bssid: net.bssid.clone(),
         gateway: net.gateway.clone(),
         reached,
         links,
