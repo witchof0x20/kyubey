@@ -1,0 +1,211 @@
+//! Which hosts can reach which, and how fast, per network we were on.
+use crate::{
+    exec::{Endpoint, Remote, Session, endpoint},
+    hosts::HostsFile,
+    types::{HostName, SshDest},
+};
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Topology {
+    /// Keyed by `state::network_key`.
+    pub networks: BTreeMap<String, Scan>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Scan {
+    pub scanned_at: u64,
+    /// Hosts this machine reached.
+    pub reached: BTreeMap<HostName, Reach>,
+    /// from -> to
+    pub links: BTreeMap<HostName, BTreeMap<HostName, Link>>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Reach {
+    pub via: SshDest,
+    pub up_bps: Option<f64>,
+    pub down_bps: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Link {
+    /// ssh answered with the target's own host key.
+    Direct,
+    /// Something answered, but we could not learn the target's key to compare.
+    Unverified,
+    /// A different machine answered at that address.
+    Mismatch,
+    None,
+}
+
+#[derive(Debug)]
+pub struct Peers {
+    pub own_keys: Vec<String>,
+    pub peers: Vec<Option<String>>,
+}
+
+/// Output of `peer_script`: `self KEY`*, then one `peer N KEY|-` each, then `end`.
+pub fn parse_peers(text: &str, count: usize) -> Result<Peers> {
+    let body = text.strip_suffix("end\n").context("incomplete peer scan")?;
+    let key_ok = |k: &str| {
+        !k.is_empty()
+            && k.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b))
+    };
+    let mut own_keys = Vec::new();
+    let mut found: Vec<Option<Option<String>>> = vec![None; count];
+    for line in body.lines() {
+        match line.split(' ').collect::<Vec<_>>()[..] {
+            ["self", k] if key_ok(k) => own_keys.push(k.into()),
+            ["peer", i, k] if k == "-" || key_ok(k) => {
+                let i: usize = i.parse().context("peer index")?;
+                let slot = found.get_mut(i).context("peer index out of range")?;
+                if slot.replace((k != "-").then(|| k.into())).is_some() {
+                    bail!("peer {i} reported twice");
+                }
+            }
+            _ => bail!("malformed peer line {line:?}"),
+        }
+    }
+    let peers = found
+        .into_iter()
+        .collect::<Option<_>>()
+        .context("peer scan is missing hosts")?;
+    Ok(Peers { own_keys, peers })
+}
+
+/// Asks for ssh host keys only; never logs in to a peer. Every interpolated
+/// value is an `Address` or a number.
+fn peer_script(own_port: u16, peers: &[Option<Endpoint>]) -> String {
+    let mut s = String::from(
+        r#"PATH="$PATH:/run/current-system/sw/bin:/usr/bin:/bin"
+key() { ssh-keyscan -T 4 -t ed25519 -p "$1" "$2" 2>/dev/null | awk '$2=="ssh-ed25519"{print $3; exit}'; }
+me() { k=$(key "$1" 127.0.0.1); [ -n "$k" ] && echo "self $k"; }
+peer() { k=$(key "$2" "$3"); echo "peer $1 ${k:--}"; }
+me 22
+"#,
+    );
+    if own_port != 22 {
+        s += &format!("me {own_port}\n");
+    }
+    for (i, p) in peers.iter().enumerate() {
+        match p {
+            Some(e) => s += &format!("peer {i} {} {} &\n", e.port, e.address),
+            None => s += &format!("echo 'peer {i} -'\n"),
+        }
+    }
+    s + "wait\necho end\n"
+}
+
+pub fn scan(session: &Session, hosts: &HostsFile, speed: bool, now: u64) -> Scan {
+    let remotes = session.connect_all(hosts);
+    // One row per address, since a host may have a LAN and an overlay name.
+    let targets: Vec<(HostName, Option<Endpoint>)> = hosts
+        .hosts
+        .iter()
+        .flat_map(|(n, h)| h.ssh.iter().map(move |d| (n.clone(), d)))
+        .map(|(n, d)| (n, endpoint(d).ok().filter(|e| !e.jumped)))
+        .collect();
+    let endpoints: Vec<_> = targets.iter().map(|t| t.1.clone()).collect();
+
+    let answers: BTreeMap<HostName, Peers> = std::thread::scope(|s| {
+        let jobs: Vec<_> = remotes
+            .iter()
+            .filter_map(|(n, r)| Some((n, r.as_ref().ok()?)))
+            .map(|(n, r)| {
+                let endpoints = &endpoints;
+                (
+                    n,
+                    s.spawn(move || -> Result<Peers> {
+                        let Remote::Ssh { dest, .. } = r else {
+                            bail!("not an ssh host")
+                        };
+                        let port = endpoint(dest)?.port;
+                        parse_peers(&r.script(&peer_script(port, endpoints))?, endpoints.len())
+                    }),
+                )
+            })
+            .collect();
+        jobs.into_iter()
+            .filter_map(|(n, j)| match j.join().expect("peer scan panicked") {
+                Ok(p) => Some((n.clone(), p)),
+                Err(e) => {
+                    eprintln!("{n}: peer scan failed: {e:#}");
+                    None
+                }
+            })
+            .collect()
+    });
+
+    let mut links = BTreeMap::new();
+    for (from, ans) in &answers {
+        let row: &mut BTreeMap<HostName, Link> = links.entry(from.clone()).or_default();
+        for ((to, _), key) in targets.iter().zip(&ans.peers) {
+            if to == from {
+                continue;
+            }
+            let own = answers
+                .get(to)
+                .map(|a| &a.own_keys)
+                .filter(|k| !k.is_empty());
+            let link = match (key, own) {
+                (None, _) => Link::None,
+                (Some(_), None) => Link::Unverified,
+                (Some(k), Some(own)) if own.contains(k) => Link::Direct,
+                _ => Link::Mismatch,
+            };
+            let best = row.entry(to.clone()).or_insert(Link::None);
+            let strength = |l: Link| match l {
+                Link::Direct => 3,
+                Link::Unverified => 2,
+                Link::Mismatch => 1,
+                Link::None => 0,
+            };
+            if strength(link) > strength(*best) {
+                *best = link;
+            }
+        }
+    }
+
+    // One host at a time: parallel transfers would compete for our own uplink.
+    let mut reached = BTreeMap::new();
+    for (n, r) in &remotes {
+        let r = match r {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("{n}: unreachable: {e:#}");
+                continue;
+            }
+        };
+        let Remote::Ssh { dest, .. } = r else {
+            continue;
+        };
+        let measure = |up| {
+            speed.then(|| {
+                r.throughput(up)
+                    .map_err(|e| eprintln!("{n}: speed test failed: {e:#}"))
+                    .ok()
+            })?
+        };
+        reached.insert(
+            n.clone(),
+            Reach {
+                via: dest.clone(),
+                up_bps: measure(true),
+                down_bps: measure(false),
+            },
+        );
+    }
+    Scan {
+        scanned_at: now,
+        reached,
+        links,
+    }
+}
