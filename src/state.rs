@@ -1,12 +1,13 @@
 //! Files kyubey writes, under the XDG data dir. Private to the user.
 use crate::{
-    history::History, hydra::Answers, inputs::Inputs, runlog::RunLog, topology::Topology,
-    trust::TrustDb, types::HostName,
+    history::History, hydra::Answers, inputs::Inputs, nix::Target, runlog::RunLog,
+    topology::Topology, trust::TrustDb, types::HostName,
 };
 use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::{ErrorKind, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
@@ -29,6 +30,13 @@ fn xdg(var: &str, fallback: &str) -> Result<PathBuf> {
 
 pub fn config_path() -> Result<PathBuf> {
     Ok(xdg("XDG_CONFIG_HOME", ".config")?.join("config.toml"))
+}
+
+/// What was planned last time, and the hosts that were compared for it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Planned {
+    pub target: Target,
+    pub hosts: BTreeSet<HostName>,
 }
 
 pub fn switched_key(project: &str, host: &HostName) -> String {
@@ -125,6 +133,19 @@ impl Store {
         let mut all = self.switched()?;
         all.insert(switched_key(project, host), inputs.clone());
         self.write("switched.json", &serde_json::to_string(&all)?)
+    }
+
+    /// Note what a plan was for, to get a head start on the next one.
+    pub fn save_planned(&self, installable: &str, planned: Planned) -> Result<()> {
+        let mut all = self.planned();
+        all.insert(installable.into(), planned);
+        self.write("planned.json", &serde_json::to_string(&all)?)
+    }
+    /// Only a hint, so anything unreadable counts as nothing.
+    pub fn planned(&self) -> BTreeMap<String, Planned> {
+        let text = self.read("planned.json").ok().flatten();
+        text.and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default()
     }
 
     pub fn log_run(&self, run: &RunLog) -> Result<()> {

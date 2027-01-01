@@ -8,6 +8,7 @@ use crate::{
         BIG_PARALLEL_CORE_SECS, HEAVY_CORE_SECS, MIN_POWER, Offload, REPACKAGE_SECS, TRIVIAL_SECS,
         Work,
     },
+    prefetch::Memory,
     probe::Probe,
     reuse::{Node, cache_wins, pick},
     timings::{TYPICAL_WIDTH, Timings, package},
@@ -17,7 +18,9 @@ use crate::{
 use anyhow::{Context, Result, anyhow};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-/// Everything needed to build `root`, as it stands in the local store.
+/// Everything needed to build `root`, as it stands in the local store. Empty if
+/// nothing will be sent anywhere.
+#[derive(Default)]
 pub struct Closure(BTreeMap<StorePath, PathInfo>);
 
 impl Closure {
@@ -33,6 +36,17 @@ impl Closure {
 struct Cached {
     download_size: u64,
     references: Vec<StorePath>,
+}
+
+/// Beyond this a guess is no longer worth sending.
+const MAX_GUESS: usize = 20_000;
+
+/// A host to compare with.
+pub struct Asked<'a> {
+    pub host: &'a Remote,
+    pub caches: &'a [CacheUrl],
+    /// What it said already.
+    pub memory: &'a Memory,
 }
 
 /// The part of the build graph that some host would have to build.
@@ -53,12 +67,71 @@ pub struct Graph {
 }
 
 impl Graph {
+    /// Guess, from this machine's store alone, what `load` will want to know
+    /// about, and ask every host in one go. Otherwise each dependency level
+    /// costs a round trip. A wrong guess only costs time.
+    pub fn foresee(target: &Target, hosts: &[Asked]) -> Result<()> {
+        let others = || hosts.iter().filter(|h| !matches!(h.host, Remote::Local));
+        if others().next().is_none() {
+            return Ok(());
+        }
+        let root = &target.drv_path;
+        let mut guess: HashSet<StorePath> = HashSet::new();
+        let mut valid: BTreeSet<StorePath> = BTreeSet::new();
+        let mut seen: HashSet<StorePath> = HashSet::new();
+        let mut level: HashMap<StorePath, BTreeSet<String>> = HashMap::new();
+        level.insert(root.clone(), target.outputs.keys().cloned().collect());
+        while !level.is_empty() {
+            let mut drvs = Vec::new();
+            for (d, outs) in std::mem::take(&mut level) {
+                let drv = read_drv(&d)?;
+                let paths: Vec<StorePath> = outs
+                    .iter()
+                    .filter_map(|o| Some(drv.outputs.get(o)?.path.clone()))
+                    .collect();
+                guess.extend(paths.iter().cloned());
+                if seen.insert(d) {
+                    drvs.push((drv, paths));
+                }
+            }
+            let here = nix::path_infos(drvs.iter().flat_map(|(_, p)| p))?;
+            valid.extend(here.keys().cloned());
+            for (drv, paths) in &drvs {
+                // What the public cache signed it also has, so nobody builds it.
+                // What is missing here the cache has too, or it is new.
+                let ends = paths
+                    .iter()
+                    .all(|p| here.get(p).is_some_and(PathInfo::is_public));
+                if !ends || drv.refuses_cache() {
+                    for (i, outs) in &drv.input_drvs {
+                        level
+                            .entry(i.clone())
+                            .or_default()
+                            .extend(outs.iter().cloned());
+                    }
+                }
+            }
+            if guess.len() > MAX_GUESS {
+                break;
+            }
+        }
+        // What cached paths need in turn will be asked about as well.
+        guess.extend(nix::local_closure(&valid)?.into_keys());
+        std::thread::scope(|s| {
+            for h in others() {
+                // Whatever fails here is asked again, and reported, later.
+                s.spawn(|| h.memory.missing(h.host, &guess));
+            }
+        });
+        Ok(())
+    }
+
     /// Walks one dependency level at a time, so each level costs one batched
     /// query per host and cache. Only follows what some host lacks: walking as
     /// if nothing were present would descend into the whole bootstrap chain.
     pub fn load(
         target: &Target,
-        hosts: &[(&Remote, &[CacheUrl])],
+        hosts: &[Asked],
         able: impl Fn(usize, &Req) -> bool,
     ) -> Result<Self> {
         let root = &target.drv_path;
@@ -66,7 +139,7 @@ impl Graph {
             root: root.clone(),
             uncached: HashMap::new(),
             cached: HashMap::new(),
-            caches: hosts.iter().map(|h| h.1.to_vec()).collect(),
+            caches: hosts.iter().map(|h| h.caches.to_vec()).collect(),
             outputs: HashMap::new(),
             refused: HashSet::new(),
             missing: hosts.iter().map(|_| Ok(HashSet::new())).collect(),
@@ -162,7 +235,7 @@ impl Graph {
     }
 
     /// Find out about everything that cached paths need in turn.
-    fn follow_references(&mut self, hosts: &[(&Remote, &[CacheUrl])]) {
+    fn follow_references(&mut self, hosts: &[Asked]) {
         let mut seen: HashSet<StorePath> = self
             .cached
             .values()
@@ -210,10 +283,10 @@ impl Graph {
 
     /// Ask each cache about what the hosts using it lack. From here if this
     /// machine uses it too, otherwise from a host that does.
-    fn ask_caches(&mut self, hosts: &[(&Remote, &[CacheUrl])], asked: &BTreeSet<StorePath>) {
+    fn ask_caches(&mut self, hosts: &[Asked], asked: &BTreeSet<StorePath>) {
         let all: BTreeSet<CacheUrl> = self.caches.iter().flatten().cloned().collect();
         for cache in &all {
-            let users = || (0..hosts.len()).filter(|i| hosts[*i].1.contains(cache));
+            let users = || (0..hosts.len()).filter(|i| hosts[*i].caches.contains(cache));
             let wanted: BTreeSet<StorePath> = asked
                 .iter()
                 .filter(|p| users().any(|i| self.missing[i].as_ref().is_ok_and(|m| m.contains(p))))
@@ -222,11 +295,11 @@ impl Graph {
             if wanted.is_empty() {
                 continue;
             }
-            let here = users().find(|i| matches!(hosts[*i].0, Remote::Local));
+            let here = users().find(|i| matches!(hosts[*i].host, Remote::Local));
             // Nearly every host uses the public cache; we can always ask that.
             let public = cache.as_str() == PUBLIC_CACHE;
             let asker = match here.or_else(|| users().find(|i| self.missing[*i].is_ok())) {
-                Some(i) if !public => hosts[i].0,
+                Some(i) if !public => hosts[i].host,
                 _ => &Remote::Local,
             };
             match nix::cache_infos(asker, &wanted, cache) {
@@ -255,12 +328,15 @@ impl Graph {
 
     /// Record which of `asked` each host lacks. A host that fails is not asked
     /// again.
-    fn ask_hosts(&mut self, hosts: &[(&Remote, &[CacheUrl])], asked: &BTreeSet<StorePath>) {
+    fn ask_hosts(&mut self, hosts: &[Asked], asked: &BTreeSet<StorePath>) {
         let answers: Vec<_> = std::thread::scope(|s| {
             let jobs: Vec<_> = hosts
                 .iter()
                 .zip(&self.missing)
-                .map(|(h, m)| m.is_ok().then(|| s.spawn(|| nix::missing(h.0, asked))))
+                .map(|(h, m)| {
+                    m.is_ok()
+                        .then(|| s.spawn(|| h.memory.missing(h.host, asked)))
+                })
                 .collect();
             jobs.into_iter()
                 .map(|j| j.map(|j| j.join().expect("store query panicked")))
@@ -527,11 +603,16 @@ pub struct Need {
 
 impl Need {
     /// What sending the plan to a host would take.
-    pub fn transfer(host: &Remote, closure: &Closure, flake: &Flake) -> Result<Self> {
+    pub fn transfer(
+        host: &Remote,
+        memory: &Memory,
+        closure: &Closure,
+        flake: &Flake,
+    ) -> Result<Self> {
         if matches!(host, Remote::Local) {
             return Ok(Self::default());
         }
-        let missing = nix::missing(host, closure.0.keys().chain([&flake.source]))?;
+        let missing = memory.missing(host, closure.0.keys().chain([&flake.source]))?;
         let mut n = Self::default();
 
         for i in closure.0.values().filter(|i| missing.contains(&i.path)) {

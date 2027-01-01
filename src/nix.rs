@@ -7,12 +7,13 @@ use crate::{
     types::{CacheUrl, StorePath},
 };
 use anyhow::{Context, Result, bail};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     path::Path,
     process::Command,
+    sync::{Mutex, MutexGuard},
 };
 
 pub fn nix() -> Command {
@@ -107,7 +108,7 @@ impl Flake {
 }
 
 /// A derivation and the outputs that were asked for.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Target {
     pub drv_path: StorePath,
@@ -131,6 +132,21 @@ pub fn updated_lock(
     run(&mut c, b"").context("looking for updates")?;
     let text = std::fs::read_to_string(to).context("reading the updated lock file")?;
     Ok(inputs::direct(&serde_json::from_str(&text)?))
+}
+
+/// Evaluates without building, announcing derivations on the way.
+pub fn eval_command(installable: &str) -> Command {
+    let mut c = nix();
+    c.args([
+        "build",
+        "--dry-run",
+        "--json",
+        "--no-write-lock-file",
+        "-vvv",
+        "--",
+        installable,
+    ]);
+    c
 }
 
 /// Evaluate as if `lock` were the flake's lock file.
@@ -164,7 +180,7 @@ pub fn eval(on: &Remote, installable: &str) -> Result<Target> {
     parse_target(&text, installable)
 }
 
-fn parse_target(text: &str, installable: &str) -> Result<Target> {
+pub fn parse_target(text: &str, installable: &str) -> Result<Target> {
     let list: Vec<Target> = serde_json::from_str(text).context("parsing evaluation result")?;
     let n = list.len();
     let Ok([t]) = <[Target; 1]>::try_from(list) else {
@@ -269,7 +285,7 @@ pub fn export_command(paths: &[&StorePath]) -> String {
     format!("nix-store --export {}", quoted.join(" "))
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PathInfo {
     pub path: StorePath,
@@ -283,9 +299,20 @@ pub struct PathInfo {
     pub download_size: u64,
     #[serde(default)]
     pub references: Vec<StorePath>,
+    #[serde(default)]
+    signatures: Vec<String>,
     /// Where a cache keeps the file, relative to the cache.
     #[serde(default)]
     pub url: String,
+}
+
+impl PathInfo {
+    /// Signed by the public cache.
+    pub fn is_public(&self) -> bool {
+        self.signatures
+            .iter()
+            .any(|s| s.starts_with("cache.nixos.org-1:"))
+    }
 }
 
 fn yes() -> bool {
@@ -309,9 +336,42 @@ impl AsRef<str> for StorePath {
 const CACHE_QUERIES: usize = 16;
 const CACHE_ANSWER: std::time::Duration = std::time::Duration::from_secs(300);
 
+/// Answers so far. What is in a store never changes, and a cache that lacked
+/// something a minute ago is not worth asking again within one run.
+static LOCAL: Mutex<BTreeMap<StorePath, PathInfo>> = Mutex::new(BTreeMap::new());
+type CacheAnswers = BTreeMap<StorePath, Option<PathInfo>>;
+static CACHED: Mutex<BTreeMap<CacheUrl, CacheAnswers>> = Mutex::new(BTreeMap::new());
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What a binary cache has of `paths`, as far as `asker` can tell.
+pub fn cache_infos(
+    asker: &Remote,
+    paths: &BTreeSet<StorePath>,
+    url: &CacheUrl,
+) -> Result<BTreeMap<StorePath, PathInfo>> {
+    let new: BTreeSet<StorePath> = {
+        let all = lock(&CACHED);
+        let known = all.get(url);
+        let unknown = |p: &&StorePath| known.is_none_or(|k| !k.contains_key(*p));
+        paths.iter().filter(unknown).cloned().collect()
+    };
+    let mut found = ask_cache(asker, &new, url)?;
+    let mut all = lock(&CACHED);
+    let known = all.entry(url.clone()).or_default();
+    for p in new {
+        let info = found.remove(&p);
+        known.insert(p, info);
+    }
+    let hit = |p: &StorePath| Some((p.clone(), known.get(p)?.clone()?));
+    Ok(paths.iter().filter_map(hit).collect())
+}
+
 /// What a binary cache has, asked from `asker`, since a host may use caches
 /// that only it can reach. In parallel, within ssh's default session limit.
-pub fn cache_infos(
+fn ask_cache(
     asker: &Remote,
     paths: &BTreeSet<StorePath>,
     url: &CacheUrl,
@@ -406,14 +466,29 @@ pub fn earlier_sizes(packages: &HashSet<String>) -> Result<std::collections::Has
 pub fn path_infos<'a>(
     paths: impl IntoIterator<Item = &'a StorePath>,
 ) -> Result<BTreeMap<StorePath, PathInfo>> {
-    let input = join(paths);
-    if input.is_empty() {
-        return Ok(BTreeMap::new());
+    let mut found = BTreeMap::new();
+    let mut new = Vec::new();
+    {
+        let known = lock(&LOCAL);
+        for p in paths {
+            match known.get(p) {
+                Some(i) => {
+                    found.insert(p.clone(), i.clone());
+                }
+                None => new.push(p),
+            }
+        }
     }
-    parse_infos(&run(
-        nix().args(["path-info", "--json", "--stdin"]),
-        input.as_bytes(),
-    )?)
+    if !new.is_empty() {
+        let input = join(new);
+        let infos = parse_infos(&run(
+            nix().args(["path-info", "--json", "--stdin"]),
+            input.as_bytes(),
+        )?)?;
+        lock(&LOCAL).extend(infos.iter().map(|(p, i)| (p.clone(), i.clone())));
+        found.extend(infos);
+    }
+    Ok(found)
 }
 
 fn parse_infos(text: &str) -> Result<BTreeMap<StorePath, PathInfo>> {

@@ -17,6 +17,7 @@ pub mod link;
 pub mod machines;
 pub mod nix;
 pub mod plan;
+pub mod prefetch;
 pub mod probe;
 pub mod reuse;
 pub mod run;

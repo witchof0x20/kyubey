@@ -211,6 +211,29 @@ pub struct Session {
     local_name: HostName,
 }
 
+/// Makes connections that belong to a session.
+#[derive(Clone)]
+pub struct Connector {
+    dir: PathBuf,
+}
+
+impl Connector {
+    pub fn connect(&self, dests: &[SshDest]) -> Result<Remote> {
+        let mut last = None;
+        for dest in dests {
+            let r = Remote::Ssh {
+                dest: dest.clone(),
+                control: self.dir.join("%C"),
+            };
+            match run_within(&mut r.command("true"), b"", PING) {
+                Ok(_) => return Ok(r),
+                Err(e) => last = Some(e),
+            }
+        }
+        Err(last.context("no ssh destinations")?)
+    }
+}
+
 #[derive(Clone)]
 pub enum Remote {
     Local,
@@ -278,18 +301,14 @@ impl Session {
     }
 
     pub fn connect(&self, dests: &[SshDest]) -> Result<Remote> {
-        let mut last = None;
-        for dest in dests {
-            let r = Remote::Ssh {
-                dest: dest.clone(),
-                control: self.dir.join("%C"),
-            };
-            match run_within(&mut r.command("true"), b"", PING) {
-                Ok(_) => return Ok(r),
-                Err(e) => last = Some(e),
-            }
+        self.connector().connect(dests)
+    }
+
+    /// For threads that may outlive their usefulness.
+    pub fn connector(&self) -> Connector {
+        Connector {
+            dir: self.dir.clone(),
         }
-        Err(last.context("no ssh destinations")?)
     }
 }
 

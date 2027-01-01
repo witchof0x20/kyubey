@@ -385,3 +385,52 @@ fn link_grid() {
     assert_eq!(lines[2], " 2 maple  ○  ·");
     assert!(lines[3].contains("identity unknown") && !plain.contains("oak"));
 }
+
+#[test]
+fn announced_derivations() {
+    use kyubey::prefetch::announced;
+    let drv = "/nix/store/00000000000000000000000000000000-a.drv";
+    assert_eq!(
+        announced(&format!("instantiated 'a' -> '{drv}'"))
+            .unwrap()
+            .as_str(),
+        drv
+    );
+    for bad in [
+        format!("warning: instantiated 'a' -> '{drv}'"),
+        "instantiated 'a' -> '/etc/passwd'".into(),
+        format!("instantiated 'a' -> '{drv}"),
+        "evaluating file 'x'".into(),
+    ] {
+        assert!(announced(&bad).is_none(), "{bad}");
+    }
+}
+
+#[test]
+fn a_host_is_asked_about_each_path_once() {
+    use kyubey::prefetch::Memory;
+    let p = |c: &str| StorePath::try_from(format!("/nix/store/{}-x", c.repeat(32))).unwrap();
+    let (a, b, c) = (p("a"), p("b"), p("c"));
+    let m = Memory::default();
+    let asked = std::cell::RefCell::new(Vec::new());
+    // Lacks b and c.
+    let ask = |new: &[&StorePath]| {
+        asked.borrow_mut().push(new.len());
+        Ok(new
+            .iter()
+            .filter(|p| ***p != a)
+            .map(|p| (*p).clone())
+            .collect())
+    };
+    assert_eq!(m.missing_with([&a, &b], ask).unwrap(), [b.clone()].into());
+    assert_eq!(
+        m.missing_with([&a, &b, &c], ask).unwrap(),
+        [b.clone(), c.clone()].into()
+    );
+    assert_eq!(m.missing_with([&a, &c], ask).unwrap(), [c.clone()].into());
+    assert_eq!(*asked.borrow(), [2, 1]);
+    // A failed question is not remembered as an answer.
+    let m = Memory::default();
+    assert!(m.missing_with([&a], |_| anyhow::bail!("offline")).is_err());
+    assert_eq!(m.missing_with([&b], ask).unwrap().len(), 1);
+}

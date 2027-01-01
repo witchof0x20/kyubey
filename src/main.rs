@@ -4,18 +4,19 @@ use kyubey::{
     config::Config,
     cores,
     exec::{Remote, Session, endpoint, run as command_output},
-    gather::{self, Closure, Graph, Helper, Need, Past, Speed},
+    gather::{self, Asked, Closure, Graph, Helper, Need, Past, Speed},
     hosts::{self, Cores, HostsFile, Kind},
     inputs,
     link::{self, Dropped, Failure, Lost, Patience},
     machines::{self, Configured, Machine, Req},
     nix::{self, Flake, Target},
     plan::{self, Candidate, Decision, Plan},
+    prefetch::{self, Ahead, Memory},
     probe::{self, Probe},
     reuse::cache_wins,
     run::{self, Mode},
     runlog::{self, Phases, RunLog},
-    state::{self, Network, Store},
+    state::{self, Network, Planned, Store},
     timings::{Timings, slowness},
     topology::{self, Link, Scan},
     transfer::Options,
@@ -336,27 +337,56 @@ fn init(dir: &Path, store: &Store) -> Result<()> {
     store.save_hosts_path(&path)
 }
 
-fn probe_all(session: &Session, hosts: &HostsFile) -> BTreeMap<HostName, Result<(Remote, Probe)>> {
-    let mut remotes = session.connect_all(hosts, |_, _| {});
-    remotes.insert(session.local_name().clone(), Ok(Remote::Local));
-    std::thread::scope(|s| {
-        let jobs: Vec<_> = remotes
-            .into_iter()
-            .map(|(n, r)| {
-                (
-                    n,
-                    s.spawn(move || {
-                        let r = r?;
-                        let p = Probe::parse(&r.script(probe::SCRIPT)?)?;
-                        Ok((r, p))
-                    }),
-                )
-            })
-            .collect();
-        jobs.into_iter()
-            .map(|(n, j)| (n, j.join().expect("probe panicked")))
-            .collect()
-    })
+/// Probes under way, one thread per host. Unreachable hosts take a while to
+/// turn out so, and often nobody needs to know.
+struct Probing {
+    answers: std::sync::mpsc::Receiver<(HostName, Result<(Remote, Probe)>)>,
+    got: Probes,
+}
+
+impl Probing {
+    fn start(session: &Session, hosts: &HostsFile) -> Self {
+        let (tx, answers) = std::sync::mpsc::channel();
+        let local = session.local_name();
+        let others = hosts.hosts.iter().filter(|(h, _)| *h != local);
+        let all = others.map(|(h, host)| (h.clone(), Some(host.ssh.clone())));
+        for (name, ssh) in all.chain([(local.clone(), None)]) {
+            let (tx, connector) = (tx.clone(), session.connector());
+            std::thread::spawn(move || {
+                let probe = || {
+                    let r = ssh.map_or(Ok(Remote::Local), |ssh| connector.connect(&ssh))?;
+                    let p = Probe::parse(&r.script(probe::SCRIPT)?)?;
+                    Ok((r, p))
+                };
+                // Nobody listening means nobody needed it.
+                let _ = tx.send((name, probe()));
+            });
+        }
+        Self {
+            answers,
+            got: BTreeMap::new(),
+        }
+    }
+
+    fn wait_for(&mut self, host: &HostName) -> Result<&Result<(Remote, Probe)>> {
+        while !self.got.contains_key(host) {
+            let (n, r) = self
+                .answers
+                .recv()
+                .with_context(|| format!("{host} was not probed"))?;
+            self.got.insert(n, r);
+        }
+        Ok(&self.got[host])
+    }
+
+    fn all(mut self) -> Probes {
+        self.got.extend(self.answers);
+        self.got
+    }
+}
+
+fn probe_all(session: &Session, hosts: &HostsFile) -> Probes {
+    Probing::start(session, hosts).all()
 }
 
 fn show_hosts(hosts: &HostsFile, store: &Store) -> Result<()> {
@@ -667,20 +697,96 @@ fn prepare<'a>(
     if evaluated.is_none() {
         eprintln!("evaluating {installable} ...");
     }
-    let (probes, evaluated) = std::thread::scope(|s| {
-        let probes = s.spawn(|| probe_all(session, hosts));
-        let root = match evaluated {
-            Some(done) => Ok(done.clone()),
-            None => timed_eval(&installable),
-        };
-        (probes.join().expect("probe panicked"), root)
+    // Hosts worth asking before evaluation is done: those already trusted with
+    // this build.
+    let mut db = store.trust()?;
+    let switching = matches!(what, What::Switch { .. }).then_some(&destination);
+    let ahead: BTreeMap<HostName, Ahead> = hosts
+        .hosts
+        .keys()
+        .chain([&local])
+        .map(|h| (h.clone(), Ahead::default()))
+        .collect();
+    let helpers: Vec<prefetch::Helper> = hosts
+        .hosts
+        .iter()
+        .filter(|(h, _)| **h != local && db.may_build(&flake.url, h, switching))
+        .filter(|(h, _)| on.as_ref().is_none_or(|o| o == *h))
+        .map(|(h, host)| prefetch::Helper {
+            name: h,
+            ahead: &ahead[h],
+            connect: Box::new(|| session.connect(&host.ssh).ok()),
+        })
+        .collect();
+    let planned_key = format!("{} {installable}", flake.url);
+    let last = store
+        .planned()
+        .remove(&planned_key)
+        .filter(|l| Path::new(l.target.drv_path.as_str()).exists());
+    let done = |l: &Planned| {
+        l.target
+            .outputs
+            .values()
+            .all(|o| Path::new(o.as_str()).exists())
+    };
+    let pending = last.as_ref().is_some_and(|l| !done(l));
+    let mut probing = Probing::start(session, hosts);
+    let evaluated = std::thread::scope(|s| match evaluated {
+        Some(done) => Ok(done.clone()),
+        None => {
+            let (work, started) = std::sync::mpsc::channel::<()>();
+            if let Some(last) = &last {
+                let (helpers, flake) = (&helpers, &flake);
+                let here = (&ahead[&local], Remote::Local);
+                s.spawn(move || {
+                    // Dropped unused if there turns out to be no work.
+                    if started.recv().is_err() {
+                        return;
+                    }
+                    let others = helpers.iter().filter(|h| last.hosts.contains(h.name));
+                    let others = others.filter_map(|h| Some((h.ahead, (h.connect)()?)));
+                    let all: Vec<_> = others.chain([here]).collect();
+                    prefetch::warm_up(&last.target, flake, &all);
+                });
+            }
+            let start = Instant::now();
+            let (pending, warm) = (pending, last.is_some());
+            prefetch::evaluate(
+                &installable,
+                &ahead[&local],
+                &helpers,
+                pending,
+                warm,
+                || {
+                    let _ = work.send(());
+                },
+            )
+            .map(|t| (t, start.elapsed().as_secs_f64()))
+        }
     });
+    drop(helpers);
     let (target, eval_secs) = evaluated?;
     let system = gather::read_drv(&target.drv_path)?.system;
 
     // Look here first. If this machine has everything, or can do the little that
     // is missing itself, other hosts need not be asked at all.
-    let enough_here = on.is_none() && quick_here(store, &local, &probes[&local], &target)?;
+    let enough_here = on.is_none()
+        && quick_here(
+            store,
+            &local,
+            probing.wait_for(&local)?,
+            &target,
+            &ahead[&local].memory,
+        )?;
+
+    let probes = if enough_here {
+        if hosts.hosts.contains_key(&destination) {
+            probing.wait_for(&destination)?;
+        }
+        probing.got
+    } else {
+        probing.all()
+    };
 
     // Nix's own configuration says what is a builder; we only choose among
     // those, this machine and the machine being switched.
@@ -701,6 +807,9 @@ fn prepare<'a>(
     {
         bail!("{h} is not a builder: no reachable machine has it in nix.buildMachines");
     }
+    if enough_here {
+        offer.retain(|h, _| *h == destination);
+    }
     // Leave out other architectures, unless it was asked for by name.
     offer.retain(|h, _| {
         on.as_ref() == Some(h)
@@ -712,11 +821,6 @@ fn prepare<'a>(
                     .is_none_or(|c| c.systems.contains(&system)),
             }
     });
-    if enough_here {
-        offer.retain(|h, _| *h == destination);
-    }
-    let mut db = store.trust()?;
-    let switching = matches!(what, What::Switch { .. }).then_some(&destination);
     let mut undecided: BTreeMap<_, _> = offer
         .iter()
         .filter(|(h, _)| !db.decided(&flake.url, h))
@@ -804,25 +908,43 @@ fn prepare<'a>(
         }
         ok
     };
-    let remotes: Vec<&Remote> = ready.iter().map(|(_, r, _)| r).collect();
-    let with_caches: Vec<(&Remote, &[CacheUrl])> = ready
+    let compared = Planned {
+        target: target.clone(),
+        hosts: ready.iter().map(|(n, _, _)| n.clone()).collect(),
+    };
+    store.save_planned(&planned_key, compared)?;
+    let asked: Vec<Asked> = ready
         .iter()
-        .map(|(_, r, p)| (r, p.caches.as_slice()))
+        .map(|(n, r, p)| Asked {
+            host: r,
+            caches: &p.caches,
+            memory: &ahead[n].memory,
+        })
         .collect();
     let (graph, transfers, (rtts, logs)) = std::thread::scope(|s| {
-        let logs: Vec<_> = remotes
+        let logs: Vec<_> = ready
             .iter()
-            .map(|r| match r {
-                Remote::Local => None,
-                r => Some(s.spawn(move || (r.round_trip().ok(), Timings::of_host(r)))),
+            .map(|(n, r, _)| {
+                let ahead = &ahead[n];
+                s.spawn(move || ahead.about(r))
             })
             .collect();
-        let graph = s.spawn(|| Graph::load(&target, &with_caches, able));
-        let transfers = Closure::load(&target.drv_path).map(|closure| {
+        let graph = s.spawn(|| {
+            Graph::foresee(&target, &asked)?;
+            Graph::load(&target, &asked, able)
+        });
+        // Only needed to send things; see `Closure::default`.
+        let stays = destination == local && ready.iter().all(|(n, _, _)| *n == local);
+        let closure = if stays {
+            Ok(Closure::default())
+        } else {
+            Closure::load(&target.drv_path)
+        };
+        let transfers = closure.map(|closure| {
             let needs = std::thread::scope(|t| {
-                let jobs: Vec<_> = remotes
+                let jobs: Vec<_> = asked
                     .iter()
-                    .map(|r| t.spawn(|| Need::transfer(r, &closure, &flake)))
+                    .map(|a| t.spawn(|| Need::transfer(a.host, a.memory, &closure, &flake)))
                     .collect();
                 jobs.into_iter()
                     .map(|j| j.join().expect("store comparison panicked"))
@@ -832,11 +954,7 @@ fn prepare<'a>(
         });
         let (rtts, logs): (Vec<_>, Vec<_>) = logs
             .into_iter()
-            .map(|j| {
-                j.map_or_else(Default::default, |j| {
-                    j.join().expect("log reading panicked")
-                })
-            })
+            .map(|j| j.join().expect("log reading panicked"))
             .unzip();
         (
             graph.join().expect("graph walk panicked"),
@@ -1140,9 +1258,14 @@ fn cost_here(
     here: &Remote,
     probe: &Probe,
     target: &Target,
+    memory: &Memory,
 ) -> Result<(Need, f64)> {
-    let caches = [(here, probe.caches.as_slice())];
-    let graph = Graph::load(target, &caches, |_, r| r.met_by(probe))?;
+    let asked = [Asked {
+        host: here,
+        caches: &probe.caches,
+        memory,
+    }];
+    let graph = Graph::load(target, &asked, |_, r| r.met_by(probe))?;
     let scan = store.topology()?.find(&Network::current()).map(|f| f.scan);
     let speed = Speed {
         up_bps: None,
@@ -1195,7 +1318,7 @@ fn plan_update(
         return Ok(());
     }
     let probe = Probe::parse(&Remote::Local.script(probe::SCRIPT)?)?;
-    let cost = |t: &Target| cost_here(store, &local, &Remote::Local, &probe, t);
+    let cost = |t: &Target| cost_here(store, &local, &Remote::Local, &probe, t, &Memory::default());
     eprintln!(
         "evaluating {host} with {} updates, one at a time; this takes a while ...",
         changes.len()
@@ -1302,11 +1425,12 @@ fn quick_here(
     local: &HostName,
     probe: &Result<(Remote, Probe)>,
     target: &Target,
+    memory: &Memory,
 ) -> Result<bool> {
     let Ok((here, probe)) = probe else {
         return Ok(false);
     };
-    let Ok((need, secs)) = cost_here(store, local, here, probe, target) else {
+    let Ok((need, secs)) = cost_here(store, local, here, probe, target, memory) else {
         return Ok(false);
     };
     let spare_battery = probe.on_battery && need.work.heavy > 0;
