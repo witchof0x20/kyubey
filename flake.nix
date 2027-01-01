@@ -24,7 +24,10 @@
             strictDeps = true;
             # For the tests.
             nativeBuildInputs = [ pkgs.openssh ];
-            meta.mainProgram = "kyubey";
+            meta = {
+              mainProgram = "kyubey";
+              license = pkgs.lib.licenses.gpl3Only;
+            };
           };
 
           checks = {
