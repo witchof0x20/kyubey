@@ -1,7 +1,7 @@
 use kyubey::{
     config::Config,
     cores::dynamic_limit,
-    plan::{Candidate, Decision, Work, decide, rank},
+    plan::{Candidate, Decision, Offload, Work, decide, rank},
     types::HostName,
 };
 
@@ -20,7 +20,11 @@ fn cand(name: &str) -> Candidate {
             heavy_core_secs: 1600.0,
             heavy: 4,
             trivial: 0,
+            chain_secs: 0.0,
         },
+        fetch_secs: 0.0,
+        delivery_secs: 0.0,
+        offload: None,
     }
 }
 
@@ -133,6 +137,7 @@ fn close_calls_only_matter_for_long_builds() {
         heavy_core_secs: 100.0,
         heavy: 1,
         trivial: 0,
+        chain_secs: 0.0,
     };
     let both = ["a", "b"].map(|n| Candidate {
         work: quick.clone(),
@@ -140,4 +145,85 @@ fn close_calls_only_matter_for_long_builds() {
     });
     let plans = rank(both.into(), &Config::default());
     assert!(matches!(decide(&plans, &Config::default()), Decision::Run));
+}
+
+fn offload(core_secs: f64, transfer_secs: f64) -> Option<Offload> {
+    Some(Offload {
+        to: HostName::try_from("helper".to_string()).unwrap(),
+        core_secs,
+        heavy: 2,
+        cores: 16.0,
+        transfer_secs,
+        chain_secs: 0.0,
+    })
+}
+
+fn here(offload: Option<Offload>, on_battery: bool) -> Candidate {
+    Candidate {
+        local: true,
+        on_battery,
+        offload,
+        ..cand("laptop")
+    }
+}
+
+#[test]
+fn heavy_packages_go_elsewhere_only_if_it_pays() {
+    let helped = |plans: Vec<kyubey::plan::Plan>| plans[0].candidate.offload.is_some();
+    let cfg = Config::default();
+    // 1600 core-seconds on 16 cores: 100 s here. Moving half runs in parallel.
+    assert!(helped(rank(
+        vec![here(None, false), here(offload(800.0, 10.0), false)],
+        &cfg
+    )));
+    // ... unless the results take too long to come back.
+    assert!(!helped(rank(
+        vec![here(None, false), here(offload(800.0, 200.0), false)],
+        &cfg
+    )));
+    // On battery a slower build that spares this machine is worth it.
+    assert!(helped(rank(
+        vec![here(None, true), here(offload(1600.0, 50.0), true)],
+        &cfg
+    )));
+}
+
+#[test]
+fn steps_that_wait_for_each_other_cannot_run_in_parallel() {
+    let mut c = cand("big");
+    c.cores = 64.0;
+    c.work.chain_secs = 90.0;
+    assert_eq!(rank(vec![c], &Config::default())[0].build_secs, 90.0);
+}
+
+#[test]
+fn bringing_the_result_back_counts() {
+    let far = Candidate {
+        cores: 32.0,
+        delivery_secs: 300.0,
+        ..cand("far")
+    };
+    let plans = rank(vec![far, here(None, false)], &Config::default());
+    assert_eq!(plans[0].candidate.builder.as_str(), "laptop");
+}
+
+#[test]
+fn a_close_call_goes_to_this_machine_unless_on_battery() {
+    let cfg = Config::default();
+    let other = || Candidate {
+        cores: 15.0,
+        ..cand("other")
+    };
+    assert_eq!(
+        decide(&rank(vec![here(None, false), other()], &cfg), &cfg),
+        Decision::Run
+    );
+    let far = Candidate {
+        delivery_secs: 200.0,
+        ..cand("other")
+    };
+    assert!(matches!(
+        decide(&rank(vec![here(None, true), far], &cfg), &cfg),
+        Decision::Ask(_)
+    ));
 }

@@ -121,13 +121,39 @@ impl Drv {
         v
     }
 
+    fn attr(&self, k: &str) -> Option<String> {
+        match &self.structured {
+            Some(s) => s.get(k).map(|v| match v {
+                serde_json::Value::String(s) => s.clone(),
+                serde_json::Value::Bool(false) | serde_json::Value::Null => String::new(),
+                v => v.to_string(),
+            }),
+            None => self.env.get(k).cloned(),
+        }
+    }
+
+    fn is_set(&self, k: &str) -> bool {
+        self.attr(k).is_some_and(|v| !v.is_empty())
+    }
+
     /// No source to compile: config files, symlink trees, wrappers.
     pub fn is_trivial(&self) -> bool {
-        let has = |k: &str| match &self.structured {
-            Some(s) => s.get(k).is_some_and(|v| !matches!(v.as_str(), Some(""))),
-            None => self.env.get(k).is_some_and(|v| !v.is_empty()),
-        };
-        !(has("src") || has("srcs"))
+        !(self.is_set("src") || self.is_set("srcs"))
+    }
+
+    /// Has a source, but probably only unpacks or patches it.
+    pub fn is_repackaging(&self) -> bool {
+        let no_compiler = self.attr("stdenv").is_some_and(|s| s.ends_with("-no-cc"))
+            && !self
+                .input_drvs
+                .keys()
+                .any(|d| d.name().starts_with("dotnet-sdk"));
+        self.is_set("dontBuild") || self.is_set("preferLocalBuild") || no_compiler
+    }
+
+    /// Nix builds these itself even if a cache has them.
+    pub fn refuses_cache(&self) -> bool {
+        self.attr("allowSubstitutes").is_some_and(|v| v.is_empty())
     }
 
     pub fn is_fixed_output(&self) -> bool {

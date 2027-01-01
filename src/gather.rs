@@ -2,12 +2,16 @@
 use crate::{
     drv::Drv,
     exec::Remote,
-    machines::Req,
+    machines::{HEAVY, Machine, Req},
     nix::{self, Flake, PathInfo, Target},
-    plan::{BIG_PARALLEL_CORE_SECS, HEAVY_CORE_SECS, TRIVIAL_SECS, UNKNOWN_BPS, Work},
+    plan::{
+        BIG_PARALLEL_CORE_SECS, HEAVY_CORE_SECS, Offload, REPACKAGE_SECS, TRIVIAL_SECS,
+        UNKNOWN_BPS, Work,
+    },
     probe::Probe,
     reuse::{Node, cache_wins, pick},
-    types::{CacheUrl, StorePath},
+    timings::{Timings, package},
+    types::{CacheUrl, HostName, StorePath},
 };
 use anyhow::{Context, Result, anyhow};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -36,6 +40,8 @@ pub struct Graph {
     caches: Vec<Vec<CacheUrl>>,
     /// derivation -> output name -> path, for everything visited.
     outputs: HashMap<StorePath, BTreeMap<String, StorePath>>,
+    /// Outputs that Nix builds itself whatever the caches have.
+    refused: HashSet<StorePath>,
     /// For each host, in the order given to `load`, the outputs it lacks.
     missing: Vec<Result<HashSet<StorePath>>>,
 }
@@ -56,6 +62,7 @@ impl Graph {
             cached: HashMap::new(),
             caches: hosts.iter().map(|h| h.1.to_vec()).collect(),
             outputs: HashMap::new(),
+            refused: HashSet::new(),
             missing: hosts.iter().map(|_| Ok(HashSet::new())).collect(),
         };
         let mut seen: HashSet<(StorePath, String)> = HashSet::new();
@@ -76,6 +83,10 @@ impl Graph {
                 if !g.outputs.contains_key(&d) {
                     if !parsed.contains_key(&d) {
                         parsed.insert(d.clone(), read_drv(&d)?);
+                    }
+                    if parsed[&d].refuses_cache() {
+                        let outs = parsed[&d].outputs.values();
+                        g.refused.extend(outs.map(|o| o.path.clone()));
                     }
                     let outs = parsed[&d].outputs.iter();
                     g.outputs.insert(
@@ -121,8 +132,19 @@ impl Graph {
         Ok(g)
     }
 
+    /// Every package some host would have to build.
+    pub fn packages(&self) -> HashSet<String> {
+        self.uncached
+            .keys()
+            .map(|d| package_of(d).to_string())
+            .collect()
+    }
+
     /// Download size, if one of host `i`'s own caches has `path`.
     fn cached_for(&self, i: usize, path: &StorePath) -> Option<u64> {
+        if self.refused.contains(path) {
+            return None;
+        }
         self.caches[i]
             .iter()
             .find_map(|c| self.cached.get(c)?.get(path).copied())
@@ -204,23 +226,114 @@ pub struct Speed {
     pub correction: f64,
 }
 
-fn build_secs(drv: &Drv, speed: &Speed) -> f64 {
-    let guess = match heavy_core_secs(drv) {
-        Some(core_secs) => core_secs / speed.cores.max(1.0),
-        None => TRIVIAL_SECS,
-    };
-    guess * speed.correction
+fn package_of(drv: &StorePath) -> &str {
+    package(drv.name().trim_end_matches(".drv"))
 }
 
-/// `None` for work that is not worth counting cores for.
-fn heavy_core_secs(drv: &Drv) -> Option<f64> {
-    if drv.is_trivial() || drv.is_fixed_output() {
-        None
-    } else if drv.features().contains(&"big-parallel") {
-        Some(BIG_PARALLEL_CORE_SECS)
-    } else {
-        Some(HEAVY_CORE_SECS)
+/// Earlier builds on this machine, to estimate the next ones by.
+pub struct Past {
+    pub timings: Timings,
+    /// Cores here, which those timings had available.
+    pub cores: f64,
+}
+
+/// One build step a host would have to do.
+#[derive(Debug)]
+pub struct Step {
+    pub drv: StorePath,
+    pub req: Req,
+    pub core_secs: f64,
+    /// Cores it can make use of.
+    width: f64,
+    /// Worth mentioning by name.
+    heavy: bool,
+    /// Steps it waits for.
+    pub inputs: Vec<usize>,
+}
+
+/// A second machine that could take some steps.
+pub struct Helper<'a> {
+    pub entry: &'a Machine,
+    pub name: &'a HostName,
+    pub remote: &'a Remote,
+    pub probe: &'a Probe,
+    pub speed: &'a Speed,
+    /// From there to here.
+    pub down_bps: Option<f64>,
+}
+
+/// A build that takes this long is worth mentioning.
+const NOTABLE_SECS: f64 = 20.0;
+
+impl Step {
+    fn new(path: &StorePath, drv: &Drv, past: &Past) -> Self {
+        let req = Req::of(drv);
+        let marked = req.features.contains(HEAVY);
+        let compiles = !(drv.is_trivial() || drv.is_fixed_output() || drv.is_repackaging());
+        // How many cores it keeps busy is a guess either way.
+        let width = match (marked, compiles) {
+            (true, _) => past.cores,
+            (false, true) => past.cores.min(4.0),
+            (false, false) => 1.0,
+        };
+        // How long a download took before says little about the next one.
+        let took = past
+            .timings
+            .secs(package_of(path))
+            .filter(|_| !drv.is_fixed_output());
+        let core_secs = match took {
+            Some(secs) => secs * width,
+            None if marked => BIG_PARALLEL_CORE_SECS,
+            None if compiles => HEAVY_CORE_SECS,
+            None if drv.is_trivial() || drv.is_fixed_output() => TRIVIAL_SECS,
+            None => REPACKAGE_SECS,
+        };
+        let heavy = took.map_or(marked || compiles, |s| s >= NOTABLE_SECS);
+        Self {
+            drv: path.clone(),
+            req,
+            core_secs,
+            width,
+            heavy,
+            inputs: Vec::new(),
+        }
     }
+
+    pub fn secs(&self, cores: f64) -> f64 {
+        self.core_secs / self.width.min(cores.max(1.0))
+    }
+}
+
+/// The longest run of steps that wait for each other.
+pub fn chain_secs(steps: &[Step], secs: impl Fn(usize) -> f64) -> f64 {
+    let mut done: Vec<Option<f64>> = vec![None; steps.len()];
+    let mut longest = 0.0;
+    for start in 0..steps.len() {
+        // Depth first without recursion; store graphs can be deep.
+        let mut stack = vec![start];
+        while let Some(&n) = stack.last() {
+            let waiting: Vec<usize> = steps[n]
+                .inputs
+                .iter()
+                .copied()
+                .filter(|i| done[*i].is_none())
+                .collect();
+            if done[n].is_none() && waiting.is_empty() {
+                let before = steps[n]
+                    .inputs
+                    .iter()
+                    .filter_map(|i| done[*i])
+                    .fold(0.0, f64::max);
+                done[n] = Some(before + secs(n));
+            }
+            if done[n].is_some() {
+                stack.pop();
+            }
+            stack.extend(waiting);
+        }
+        longest = f64::max(longest, done[start].unwrap_or(0.0));
+    }
+    longest
 }
 
 /// Results in the local store, and what sending them to one host involves.
@@ -297,6 +410,7 @@ pub struct Need {
     /// Results to send from here instead of building them there.
     pub reuse: Vec<StorePath>,
     pub reuse_bytes: u64,
+    pub steps: Vec<Step>,
     /// What this host cannot build itself.
     pub beyond: BTreeSet<Req>,
 }
@@ -336,6 +450,7 @@ impl Need {
         probe: &Probe,
         g: &Graph,
         speed: &Speed,
+        past: &Past,
     ) -> Result<()> {
         let missing = g.missing[index].as_ref().map_err(|e| anyhow!("{e:#}"))?;
 
@@ -389,11 +504,16 @@ impl Need {
                 speed,
             )?
         };
-        let nodes: Vec<Node> = drvs
+        let mut steps: Vec<Option<Step>> = drvs
             .iter()
+            .map(|d| Some(Step::new(d, &g.uncached[*d], past)))
+            .collect();
+        let nodes: Vec<Node> = steps
+            .iter()
+            .flatten()
             .enumerate()
-            .map(|(id, d)| Node {
-                build_secs: build_secs(&g.uncached[*d], speed),
+            .map(|(id, step)| Node {
+                build_secs: step.core_secs / speed.cores.max(1.0) * speed.correction,
                 inputs: std::mem::take(&mut inputs[id]),
                 upload: here.uploads(&wanted[id]),
             })
@@ -408,30 +528,122 @@ impl Need {
             self.reuse.extend(wanted[id].iter().map(|p| (*p).clone()));
         }
         let mut fetched = HashSet::new();
+        let order: HashMap<usize, usize> = picked
+            .build
+            .iter()
+            .enumerate()
+            .map(|(new, old)| (*old, new))
+            .collect();
         for id in picked.build {
-            self.add(drvs[id], &g.uncached[drvs[id]], probe);
             for out in fetches[id].iter().filter(|o| fetched.insert(**o)) {
                 self.fetch_bytes += g.cached_for(index, out).unwrap_or(0);
             }
+            let mut step = steps[id].take().expect("each step is built once");
+            step.inputs = nodes[id]
+                .inputs
+                .iter()
+                .filter_map(|i| order.get(i).copied())
+                .collect();
+            self.add(&step, probe);
+            self.steps.push(step);
         }
+        self.work.chain_secs = chain_secs(&self.steps, |i| self.steps[i].secs(speed.cores));
         self.reuse_bytes = sent.iter().map(|i| here.sizes[*i]).sum();
         self.heavy.sort();
         Ok(())
     }
 
-    fn add(&mut self, path: &StorePath, drv: &Drv, probe: &Probe) {
-        let req = Req::of(drv);
-        if !req.met_by(probe) {
-            self.beyond.insert(req);
+    fn add(&mut self, step: &Step, probe: &Probe) {
+        if !step.req.met_by(probe) {
+            self.beyond.insert(step.req.clone());
         }
-        match heavy_core_secs(drv) {
-            None => self.work.trivial += 1,
-            Some(core_secs) => {
-                self.work.heavy += 1;
-                self.work.heavy_core_secs += core_secs;
-                self.heavy
-                    .push(path.name().trim_end_matches(".drv").to_string());
+        if step.heavy {
+            self.work.heavy += 1;
+            let name = step.drv.name().trim_end_matches(".drv");
+            self.heavy.push(name.to_string());
+        } else {
+            self.work.trivial += 1;
+        }
+        // `trivial` steps are charged a fixed time each; add what is above it.
+        self.work.heavy_core_secs += if step.heavy {
+            step.core_secs
+        } else {
+            (step.core_secs - TRIVIAL_SECS).max(0.0)
+        };
+    }
+
+    /// What it would take to have a helper build the steps its entry accepts.
+    pub fn offload(&self, helper: &Helper, here: &Speed) -> Result<Option<Offload>> {
+        let Helper {
+            entry,
+            name,
+            remote: to,
+            probe,
+            speed: there,
+            down_bps,
+        } = *helper;
+        let moved: BTreeSet<usize> = (0..self.steps.len())
+            .filter(|i| entry.covers(&self.steps[*i].req))
+            .collect();
+        if moved.is_empty() {
+            return Ok(None);
+        }
+        // What they need that is already here. Nix has the helper use its own
+        // caches first (builders-use-substitutes).
+        let mut needs: BTreeSet<StorePath> = BTreeSet::new();
+        for i in &moved {
+            let drv = read_drv(&self.steps[*i].drv)?;
+            needs.extend(drv.input_srcs.iter().cloned());
+            for (d, outs) in &drv.input_drvs {
+                let input = read_drv(d)?;
+                needs.extend(
+                    outs.iter()
+                        .filter_map(|o| Some(input.outputs.get(o)?.path.clone())),
+                );
             }
         }
+        let up = Here::find(to, needs.iter(), &probe.caches, there)?
+            .sizes
+            .iter()
+            .sum::<u64>();
+        // What is not built yet, going by its predecessor.
+        let between: BTreeSet<usize> = moved
+            .iter()
+            .flat_map(|i| &self.steps[*i].inputs)
+            .filter(|i| !moved.contains(i))
+            .copied()
+            .collect();
+        let names = moved
+            .iter()
+            .chain(&between)
+            .map(|i| package_of(&self.steps[*i].drv));
+        let sizes = nix::earlier_sizes(&names.map(String::from).collect())?;
+        let size = |i: &usize| {
+            sizes
+                .get(package_of(&self.steps[*i].drv))
+                .copied()
+                .unwrap_or(UNKNOWN_OUTPUT) as f64
+        };
+        let down = |i: &usize| size(i) / down_bps.unwrap_or(UNKNOWN_BPS).max(1.0);
+        let up_bps = there.up_bps.unwrap_or(UNKNOWN_BPS).max(1.0);
+        let up_secs = (up as f64 + between.iter().map(size).sum::<f64>()) / up_bps;
+        let chain = chain_secs(&self.steps, |i| {
+            if moved.contains(&i) {
+                self.steps[i].secs(there.cores) + down(&i)
+            } else {
+                self.steps[i].secs(here.cores)
+            }
+        });
+        Ok(Some(Offload {
+            to: name.clone(),
+            core_secs: moved.iter().map(|i| self.steps[*i].core_secs).sum(),
+            heavy: moved.iter().filter(|i| self.steps[**i].heavy).count(),
+            cores: there.cores,
+            transfer_secs: up_secs + moved.iter().map(down).sum::<f64>(),
+            chain_secs: up_secs + chain,
+        }))
     }
 }
+
+/// Assumed for a package with no earlier version here.
+const UNKNOWN_OUTPUT: u64 = 50_000_000;

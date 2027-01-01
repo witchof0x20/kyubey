@@ -4,7 +4,7 @@ use kyubey::{
     config::Config,
     cores,
     exec::{Remote, Session, endpoint},
-    gather::{self, Closure, Graph, Need, Speed},
+    gather::{self, Closure, Graph, Helper, Need, Past, Speed},
     hosts::{self, Cores, HostsFile, Kind},
     machines::{self, Configured, Machine, Req},
     nix::{self, Flake, Target},
@@ -13,6 +13,7 @@ use kyubey::{
     reuse::cache_wins,
     run::{self, Delivery, Mode},
     state::{self, Network, Store},
+    timings::Timings,
     topology::{self, Link, Scan},
     trust::{Trust, TrustDb, parse_own, parse_selection},
     types::{CacheUrl, HostName},
@@ -583,6 +584,8 @@ struct Prepared {
     plans: Vec<Plan>,
     details: BTreeMap<HostName, Detail>,
     remotes: BTreeMap<HostName, Remote>,
+    /// Builder entries for taking only heavy packages.
+    offloads: BTreeMap<HostName, Machine>,
     scan: Option<Scan>,
     ruled_out: Vec<(HostName, String)>,
     untrusted: Vec<HostName>,
@@ -784,15 +787,20 @@ fn prepare(
             correction: history.correction(n),
         })
         .collect();
+    let past = Past {
+        timings: Timings::load(&graph.packages()),
+        cores: std::thread::available_parallelism().map_or(1.0, |n| n.get() as f64),
+    };
     let needs: Vec<Result<Need>> = std::thread::scope(|s| {
         let jobs: Vec<_> = transfers
             .into_iter()
             .enumerate()
             .map(|(i, need)| {
                 let (graph, (_, r, p), speed) = (&graph, &ready[i], &speeds[i]);
+                let past = &past;
                 s.spawn(move || {
                     let mut need = need?;
-                    need.add_builds(i, r, p, graph, speed)?;
+                    need.add_builds(i, r, p, graph, speed, past)?;
                     Ok(need)
                 })
             })
@@ -804,6 +812,7 @@ fn prepare(
 
     let mut candidates = Vec::new();
     let mut details = BTreeMap::new();
+    let mut offloads = BTreeMap::new();
     // Evaluating elsewhere can give a system that differs in its revision
     // metadata, which deploy-rs would then build again.
     let deployed = matches!(what, What::Switch { .. })
@@ -841,6 +850,9 @@ fn prepare(
             cores: speed.cores,
             work: need.work.clone(),
             correction: speed.correction,
+            fetch_secs: need.fetch_bytes as f64 / speed.cache_bps.unwrap_or(UNKNOWN_CACHE_BPS),
+            delivery_secs: 0.0,
+            offload: None,
         };
         if !is_local && !deployed {
             candidates.push(Candidate {
@@ -849,6 +861,35 @@ fn prepare(
                 eval_secs,
                 ..base.clone()
             });
+        }
+        // Build here, but have a second machine take the heavy packages. Not
+        // when one host was asked for by name.
+        for (h, m) in entries.iter().filter(|_| is_local && on.is_none()) {
+            let Some(m) = m.heavy_only() else { continue };
+            let Some(at) = ready.iter().position(|(r, _, _)| r == h) else {
+                continue;
+            };
+            let (_, remote, probe) = &ready[at];
+            let down = scan.as_ref().and_then(|s| s.reached.get(h)?.down_bps);
+            let helper = Helper {
+                entry: &m,
+                name: h,
+                remote,
+                probe,
+                speed: &speeds[at],
+                down_bps: down,
+            };
+            match need.offload(&helper, speed) {
+                Ok(None) => {}
+                Ok(Some(o)) => {
+                    offloads.insert(h.clone(), m);
+                    candidates.push(Candidate {
+                        offload: Some(o),
+                        ..base.clone()
+                    });
+                }
+                Err(e) => eprintln!("not considering {h} for heavy packages: {}", last_line(&e)),
+            }
         }
         candidates.push(base);
         details.insert(
@@ -874,6 +915,18 @@ fn prepare(
         }
     }
 
+    // A result built elsewhere still has to get there, and most of what the
+    // destination would download to build it, it also needs to run it.
+    if let Some(Detail { need, .. }) = details.get(&destination) {
+        let at = ready.iter().zip(&speeds).find(|(r, _)| r.0 == destination);
+        let cache = at
+            .and_then(|(_, s)| s.cache_bps)
+            .unwrap_or(UNKNOWN_CACHE_BPS);
+        for c in candidates.iter_mut().filter(|c| c.builder != destination) {
+            c.delivery_secs = need.fetch_bytes as f64 / cache;
+        }
+    }
+
     let remotes = ready.into_iter().map(|(n, r, _)| (n, r)).collect();
     let untrusted = offer.into_keys().filter(|n| !trusts(n)).collect();
     Ok(Prepared {
@@ -889,6 +942,7 @@ fn prepare(
         closure,
         details,
         remotes,
+        offloads,
         ruled_out,
         untrusted,
         could_help: could_help.into_inner().expect("graph walk panicked"),
@@ -896,6 +950,8 @@ fn prepare(
 }
 
 const SHOWN: usize = 4;
+/// Assumed until a scan has measured it.
+const UNKNOWN_CACHE_BPS: f64 = 10e6;
 
 impl Prepared {
     fn show(&self) {
@@ -908,10 +964,11 @@ impl Prepared {
                 helpers,
                 ..
             } = &self.details[&c.builder];
-            let how = match (c.local, c.remote_eval) {
-                (true, _) => "",
-                (_, true) => ", sending the flake and evaluating there",
-                (_, false) => ", sending derivations",
+            let how = match (c.local, c.remote_eval, &c.offload) {
+                (true, _, Some(o)) => format!(", heavy packages on {}", o.to),
+                (true, _, None) => String::new(),
+                (_, true, _) => ", sending the flake and evaluating there".into(),
+                (_, false, _) => ", sending derivations".into(),
             };
             println!(
                 "{}) build on {}{how}   ~{} (rough)",
@@ -929,6 +986,14 @@ impl Prepared {
                 format!("limited to {l}")
             });
             println!("     cores   {cores}, about {:.0} idle now", c.cores);
+            if let Some(o) = &c.offload {
+                println!(
+                    "     there   {} of them on {}, {} to move them and their results",
+                    o.heavy,
+                    o.to,
+                    duration(o.transfer_secs)
+                );
+            }
             if !helpers.is_empty() {
                 let names: Vec<_> = helpers.iter().map(|h| h.0.as_str()).collect();
                 let reqs: Vec<_> = need.beyond.iter().map(|r| r.to_string()).collect();
@@ -1081,7 +1146,14 @@ impl Prepared {
         let limit = detail
             .limit
             .map(|l| cores::split(l, detail.need.work.heavy));
-        let helpers: Vec<_> = detail.helpers.iter().map(|h| h.1.line.clone()).collect();
+        let offload = c.offload.as_ref().map(|o| &self.offloads[&o.to]);
+        let helpers: Vec<_> = detail
+            .helpers
+            .iter()
+            .map(|h| &h.1)
+            .chain(offload)
+            .map(|m| m.line.clone())
+            .collect();
         let args = run::build_args(
             &target.drv_path,
             target.outputs.keys().map(String::as_str),
@@ -1091,7 +1163,8 @@ impl Prepared {
         eprintln!("building on {} ...", c.builder);
         let start = Instant::now();
         remote.interactive(&args)?;
-        if c.work.heavy > 0 {
+        // A build split over two machines says nothing about either.
+        if c.work.heavy > 0 && c.offload.is_none() {
             let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
             let mut h = store.history()?;
             h.record(

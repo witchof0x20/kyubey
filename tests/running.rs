@@ -7,6 +7,7 @@ use kyubey::{
     machines::{Machine, Req, choose, configured, parse_list},
     reuse::{Node, cache_wins, pick},
     run::{Mode, activation, build_args, shell_quote},
+    timings::{Timings, package},
     types::{HostName, StorePath},
 };
 
@@ -297,4 +298,77 @@ fn borrowed_keys_are_limited_to_one_hop() {
     ] {
         assert!(c.contains(needed), "{needed}");
     }
+}
+
+#[test]
+fn heavy_only_entry() {
+    let vm = Machine::parse(VM).unwrap().heavy_only().unwrap();
+    assert!(vm.covers(&req("aarch64-linux", &["big-parallel"])));
+    assert!(
+        !vm.covers(&req("aarch64-linux", &[])),
+        "small work stays here"
+    );
+    assert_eq!(Machine::parse(&vm.line).unwrap().host, "vm-builder");
+    assert!(
+        !Machine::parse(&vm.line)
+            .unwrap()
+            .covers(&req("aarch64-linux", &[]))
+    );
+    let birch = Machine::parse(BIRCH).unwrap();
+    assert!(
+        birch
+            .heavy_only()
+            .unwrap()
+            .line
+            .starts_with("ssh://nix-ssh@")
+    );
+    assert!(
+        Machine::parse("ssh://a x86_64-linux")
+            .unwrap()
+            .heavy_only()
+            .is_none(),
+        "cannot do heavy work"
+    );
+}
+
+#[test]
+fn package_names_ignore_versions() {
+    for (name, want) in [
+        ("foo-deps-0.1.0", "foo-deps"),
+        ("rust-std-1.98.1-x86_64-unknown-linux-gnu", "rust-std"),
+        ("unit-nix-gc.service", "unit-nix-gc.service"),
+        ("7zip-23.01", "7zip"),
+    ] {
+        assert_eq!(package(name), want);
+    }
+}
+
+#[test]
+fn timings_come_from_build_logs() {
+    let dir = tempfile::tempdir().unwrap();
+    let sub = dir.path().join("ab");
+    std::fs::create_dir(&sub).unwrap();
+    let hash = "0".repeat(30);
+    for n in ["foo-1.0", "foo-1.1", "bar-2"] {
+        std::fs::write(sub.join(format!("{hash}-{n}.drv.bz2")), "x").unwrap();
+    }
+    std::fs::write(sub.join("not a log"), "x").unwrap();
+    let t = Timings::read(dir.path(), &["foo".to_string(), "baz".into()].into());
+    // Created and written at once; some filesystems have no creation times.
+    assert!(t.secs("foo").is_none_or(|s| s < 5.0));
+    assert!(t.secs("bar").is_none() && t.secs("baz").is_none());
+    let t = Timings::from_samples([("foo", 9.0), ("foo", 1.0), ("foo", 10.0)]);
+    assert_eq!(t.secs("foo"), Some(9.0));
+    // Rebuilding the same derivation overwrites its log but keeps the creation
+    // date, so some samples span the time between two builds.
+    let day = 86_400.0;
+    let t = Timings::from_samples([
+        ("a", 100.0),
+        ("a", 9784.0),
+        ("a", 130.0),
+        ("a", day),
+        ("b", day),
+    ]);
+    assert_eq!(t.secs("a"), Some(130.0));
+    assert_eq!(t.secs("b"), None);
 }

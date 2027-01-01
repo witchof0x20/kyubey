@@ -2,6 +2,7 @@
 use crate::{
     exec::{Remote, run},
     run::shell_quote,
+    timings::package,
     types::{CacheUrl, StorePath},
 };
 use anyhow::{Context, Result, bail};
@@ -259,6 +260,38 @@ pub fn local_closure<'a>(
         nix().args(["path-info", "--json", "--recursive", "--stdin"]),
         input.as_bytes(),
     )?)
+}
+
+/// The size of earlier versions of packages, from what is in the local store.
+pub fn earlier_sizes(packages: &HashSet<String>) -> Result<std::collections::HashMap<String, u64>> {
+    const SAMPLES: usize = 3;
+    let mut found: BTreeMap<&str, Vec<StorePath>> = BTreeMap::new();
+    for e in std::fs::read_dir("/nix/store")
+        .context("listing the store")?
+        .flatten()
+    {
+        let Some(name) = e.file_name().to_str().map(String::from) else {
+            continue;
+        };
+        let Ok(path) = StorePath::try_from(format!("/nix/store/{name}")) else {
+            continue;
+        };
+        if path.is_drv() {
+            continue;
+        }
+        if let Some(key) = packages.get(package(path.name())) {
+            let v = found.entry(key).or_default();
+            if v.len() < SAMPLES {
+                v.push(path);
+            }
+        }
+    }
+    let infos = path_infos(found.values().flatten())?;
+    let size = |v: Vec<StorePath>| v.iter().filter_map(|p| Some(infos.get(p)?.nar_size)).max();
+    Ok(found
+        .into_iter()
+        .filter_map(|(k, v)| Some((k.to_string(), size(v)?)))
+        .collect())
 }
 
 /// Those of `paths` that are in the local store.

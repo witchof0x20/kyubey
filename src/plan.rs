@@ -1,9 +1,11 @@
 //! Scoring. Pure: everything measured arrives in a `Candidate`.
 use crate::{config::Config, types::HostName};
 
-/// Guesses until real build timings are recorded.
+/// Guesses for packages that were never built here.
 pub const HEAVY_CORE_SECS: f64 = 300.0;
 pub const BIG_PARALLEL_CORE_SECS: f64 = 3600.0;
+/// One core each.
+pub const REPACKAGE_SECS: f64 = 10.0;
 pub const TRIVIAL_SECS: f64 = 0.5;
 /// Below this, answering a question takes longer than picking wrong.
 const WORTH_ASKING_SECS: f64 = 60.0;
@@ -15,6 +17,21 @@ pub struct Work {
     pub heavy_core_secs: f64,
     pub heavy: usize,
     pub trivial: usize,
+    /// The longest run of steps that wait for each other, on this builder.
+    pub chain_secs: f64,
+}
+
+/// Packages marked as heavy, built on a second machine meanwhile.
+#[derive(Clone, Debug)]
+pub struct Offload {
+    pub to: HostName,
+    pub core_secs: f64,
+    pub heavy: usize,
+    pub cores: f64,
+    /// Sending what they need and bringing their results back.
+    pub transfer_secs: f64,
+    /// As in `Work`, with those packages on the other machine.
+    pub chain_secs: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -32,11 +49,29 @@ pub struct Candidate {
     /// Actual over guessed build time on this builder so far.
     pub correction: f64,
     pub work: Work,
+    /// Downloading from caches, on the builder.
+    pub fetch_secs: f64,
+    /// Getting the result from the builder to where it belongs.
+    pub delivery_secs: f64,
+    pub offload: Option<Offload>,
 }
 
 impl Candidate {
+    /// What is left for the builder itself.
+    fn own_secs(&self) -> f64 {
+        let moved = self.offload.as_ref().map_or(0.0, |o| o.core_secs);
+        let small = self.work.trivial as f64 * TRIVIAL_SECS;
+        ((self.work.heavy_core_secs - moved).max(0.0) + small) / self.cores.max(1.0)
+    }
+
     pub fn guessed_build_secs(&self) -> f64 {
-        self.work.heavy_core_secs / self.cores.max(1.0) + self.work.trivial as f64 * TRIVIAL_SECS
+        match &self.offload {
+            None => self.own_secs().max(self.work.chain_secs),
+            Some(o) => {
+                let theirs = o.core_secs / o.cores.max(1.0) + o.transfer_secs;
+                self.own_secs().max(theirs).max(o.chain_secs)
+            }
+        }
     }
 }
 
@@ -51,7 +86,8 @@ pub struct Plan {
 
 impl Plan {
     pub fn secs(&self) -> f64 {
-        self.candidate.eval_secs + self.upload_secs + self.build_secs
+        let c = &self.candidate;
+        c.eval_secs + self.upload_secs + c.fetch_secs + self.build_secs + c.delivery_secs
     }
 }
 
@@ -74,7 +110,18 @@ pub fn rank(candidates: Vec<Candidate>, cfg: &Config) -> Vec<Plan> {
             } else {
                 1.0
             };
-            let score = c.eval_secs + upload_secs + build_secs * penalty;
+            // Battery is spent on our own share, not while another machine works.
+            let own = if c.offload.is_some() {
+                c.own_secs() * c.correction
+            } else {
+                build_secs
+            };
+            let score = c.eval_secs
+                + upload_secs
+                + c.fetch_secs
+                + build_secs
+                + own * (penalty - 1.0)
+                + c.delivery_secs;
             Plan {
                 candidate: c,
                 upload_secs,
@@ -98,10 +145,12 @@ pub fn decide(plans: &[Plan], cfg: &Config) -> Decision {
     if let Some(next) = plans.iter().find(|p| p.candidate.builder != c.builder)
         && next.score <= best.score * (1.0 + cfg.close_margin)
         && best.score > WORTH_ASKING_SECS
+        // Staying here needs no trust or transfers, so it wins a near tie.
+        && !(c.local && !c.on_battery)
     {
         why.push(format!("{} is about as good", next.candidate.builder));
     }
-    if c.local && c.on_battery && c.work.heavy > 0 {
+    if c.local && c.on_battery && c.work.heavy > c.offload.as_ref().map_or(0, |o| o.heavy) {
         why.push("it builds here on battery".into());
     }
     if c.upload_bytes > cfg.ask_upload_mb.saturating_mul(1_000_000) {

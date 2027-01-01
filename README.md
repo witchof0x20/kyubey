@@ -22,7 +22,10 @@ It runs the best plan by itself when that is clear-cut, and asks when plans over
 a minute long are close, when it would compile on battery, or when it would upload a lot. `--yes`
 and `--on HOST` skip the question. Nothing skips trust.
 
-Times are rough guesses, corrected per host as kyubey records real builds.
+Build times come from the logs Nix keeps of earlier builds on this machine, and
+are guesses only for packages it has never built. Estimates include downloading,
+bringing results back, and steps that have to wait for each other. They are still
+rough, and corrected per host as kyubey records real builds.
 
 Hosts that the flake lists under `deploy.nodes` are activated with deploy-rs,
 others with `nixos-rebuild` on the host itself. Macs are activated the way
@@ -57,6 +60,8 @@ it is later added to a `nix.buildMachines`.
 For the builds it runs, kyubey overrides `nix.buildMachines` so nothing else gets
 work. If the chosen host cannot build some part itself (another architecture,
 say), it passes Nix just the entries of that host's `nix.buildMachines` that can.
+When that is estimated to be faster, or spares the battery, it also has a trusted
+builder take just the packages marked `big-parallel` while the rest is built here.
 Nix cannot pass a core limit to such a helper, so hosts with `cores` set are
 never helpers.
 

@@ -18,6 +18,7 @@ pub mod probe;
 pub mod reuse;
 pub mod run;
 pub mod state;
+pub mod timings;
 pub mod topology;
 pub mod trust;
 pub mod types;

@@ -8,6 +8,9 @@ use crate::{
 use anyhow::{Context, Result, bail};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// The feature Nixpkgs uses to mark packages that need a strong machine.
+pub const HEAVY: &str = "big-parallel";
+
 #[derive(Clone, Debug)]
 pub struct Machine {
     /// The entry as Nix wrote it, including the key path on that host.
@@ -87,6 +90,24 @@ impl Machine {
             features: set(5),
             mandatory: set(6),
         })
+    }
+
+    /// The same entry, but declining everything that is not marked as heavy.
+    /// `None` if it does not take heavy work.
+    pub fn heavy_only(&self) -> Option<Self> {
+        if !self.features.contains(HEAVY) && !self.mandatory.contains(HEAVY) {
+            return None;
+        }
+        let mut f: Vec<String> = self
+            .line
+            .split_ascii_whitespace()
+            .map(String::from)
+            .collect();
+        f.resize(f.len().max(7), "-".into());
+        let mut mandatory = self.mandatory.clone();
+        mandatory.insert(HEAVY.into());
+        f[6] = mandatory.into_iter().collect::<Vec<_>>().join(",");
+        Self::parse(&f.join(" ")).ok()
     }
 
     pub fn covers(&self, r: &Req) -> bool {

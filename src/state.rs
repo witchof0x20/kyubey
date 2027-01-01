@@ -62,8 +62,16 @@ impl Store {
     }
 
     pub fn trust(&self) -> Result<TrustDb> {
-        self.read("trust.toml")?
-            .map_or_else(|| Ok(TrustDb::default()), |t| TrustDb::parse(&t))
+        match self.read("trust.toml")? {
+            Some(t) => TrustDb::parse(&t).with_context(|| {
+                let path = self.dir.join("trust.toml");
+                format!(
+                    "{} is damaged, or was written by a newer kyubey: try updating",
+                    path.display()
+                )
+            }),
+            None => Ok(TrustDb::default()),
+        }
     }
     pub fn save_trust(&self, db: &TrustDb) -> Result<()> {
         self.write("trust.toml", &db.to_toml()?)
