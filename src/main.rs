@@ -1196,12 +1196,10 @@ fn plan_update(
                     let (attr, current, lock, cost) = (&attr, &current, &lock, &cost);
                     let before = &before;
                     s.spawn(move || {
-                        let file = lock(name.map_or("everything", |_| "one")).with_extension(
-                            format!("{:?}", std::thread::current().id()).replace(['(', ')'], ""),
-                        );
                         let file = match name {
                             None => lock("everything"),
                             Some(n) => {
+                                let file = lock(&format!("{:?}", std::thread::current().id()));
                                 nix::updated_lock(dir, before, Some(n), &file)?;
                                 file
                             }
